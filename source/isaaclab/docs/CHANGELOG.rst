@@ -1,6 +1,23 @@
 Changelog
 ---------
 
+4.5.26 (2026-04-03)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :class:`~isaaclab.scene.CollisionGroupCfg` and :attr:`~isaaclab.scene.InteractiveSceneCfg.collision_groups`
+  for intra-environment collision filtering. This allows fine-grained control over which assets can
+  collide within each environment using named collision groups with allowlist semantics.
+
+Fixed
+^^^^^
+
+* Fixed ``CreateShaderPrimFromSdrCommand`` call in :func:`~isaaclab.sim.spawners.materials.visual_materials.spawn_preview_surface`
+  using outdated ``name`` keyword argument (renamed to ``prim_name`` in recent Isaac Sim versions).
+
+
 4.5.25 (2026-04-01)
 ~~~~~~~~~~~~~~~~~~~
 

@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING
 from isaaclab.physics import PhysicsCfg
 from isaaclab.utils import configclass
 
+from .newton_collision_cfg import NewtonCollisionPipelineCfg
+
 if TYPE_CHECKING:
-    from .newton_manager import NewtonManager
+    from isaaclab_newton.physics import NewtonManager
 
 
 @configclass
@@ -104,8 +106,26 @@ class MJWarpSolverCfg(NewtonSolverCfg):
     """Whether to use parallel line search."""
 
     use_mujoco_contacts: bool = True
-    """Whether to use MuJoCo's contact solver."""
+    """Whether to use MuJoCo's internal contact solver.
 
+    If ``True`` (default), MuJoCo handles collision detection and contact resolution internally.
+    If ``False``, MuJoCo's collision detection is disabled, and Newton's :class:`CollisionPipeline`
+    must be used instead (set :attr:`NewtonCfg.collision_cfg`).
+
+    .. warning::
+        This must be consistent with :attr:`NewtonCfg.collision_cfg`. If ``use_mujoco_contacts=False``,
+        you must also set ``collision_cfg`` to a :class:`NewtonCollisionPipelineCfg` instance.
+        Mismatched settings will cause simulation errors (e.g., NaN values).
+    """
+    
+    tolerance: float = 1e-6
+    """Solver convergence tolerance for the constraint residual.
+
+    The solver iterates until the residual drops below this threshold or
+    ``iterations`` is reached.  Lower values give more precise constraint
+    satisfaction at the cost of more iterations.  MuJoCo default is ``1e-8``;
+    Newton default is ``1e-6``.
+    """
 
 @configclass
 class XPBDSolverCfg(NewtonSolverCfg):
@@ -195,6 +215,33 @@ class FeatherstoneSolverCfg(NewtonSolverCfg):
 
 
 @configclass
+class NanReplayCfg:
+    """Configuration for the NaN replay debug buffer.
+
+    When attached to :class:`NewtonCfg`, a rolling buffer of GPU state snapshots
+    is kept.  If a NaN is detected after a physics step the buffer is exported to
+    disk (with optional USD scene export) and simulation is halted.
+    """
+
+    buffer_size: int = 200
+    """Number of state snapshots to keep in the rolling buffer.
+
+    Capped at 2000 to bound GPU memory use.
+    """
+
+    export_path: str = "./nan_debug/"
+    """Directory for exported ``.npz`` and ``.usd`` files."""
+
+    max_exports: int = 5
+    """Maximum number of NaN export events before halting simulation.
+
+    Each export event covers a distinct set of newly-NaN env_ids.  After this
+    many exports the debug buffer stops recording and the physics step raises
+    ``RuntimeError``.
+    """
+
+
+@configclass
 class NewtonCfg(PhysicsCfg):
     """Configuration for Newton physics manager.
 
@@ -216,5 +263,24 @@ class NewtonCfg(PhysicsCfg):
     If set to False, the simulation performance will be severely degraded.
     """
 
+    nan_replay: NanReplayCfg | None = None
+    """NaN replay debug buffer configuration.
+
+    Set to a :class:`NanReplayCfg` instance to enable the rolling state buffer
+    and automatic NaN detection / export.  ``None`` (default) disables the
+    feature entirely — no memory is allocated and no per-step overhead is added.
+    """
+
     solver_cfg: NewtonSolverCfg = MJWarpSolverCfg()
     """Solver configuration. Default is MJWarpSolverCfg()."""
+
+    collision_cfg: NewtonCollisionPipelineCfg | None = None
+    """Newton collision pipeline configuration.
+
+    If ``None`` (default), the solver's native collision pipeline is used (e.g., MuJoCo's
+    internal contact solver for :class:`MJWarpSolverCfg`).
+
+    If set, Newton's :class:`CollisionPipeline` is used with the specified parameters.
+    This is required for scenarios where the solver's native collision does not support
+    the geometry (e.g., mesh terrain with MuJoCo Warp).
+    """

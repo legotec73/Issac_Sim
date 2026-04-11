@@ -42,8 +42,8 @@ INSTALL_REQUIRES = [
 EXTRAS_REQUIRE = {
     "all": [
         "prettytable==3.3.0",
-        "mujoco==3.5.0",
-        "mujoco-warp==3.5.0.2",
+        "mujoco==3.6.0",
+        "mujoco-warp==3.6.0",
         "PyOpenGL-accelerate==3.1.10",
         "newton @ git+https://github.com/newton-physics/newton.git@2684d75bfa4bb8b058a93b81c458a74b7701c997",
     ],
@@ -74,6 +74,8 @@ setup(
         "isaaclab_newton.physics",
         "isaaclab_newton.renderers",
         "isaaclab_newton.scene_data_providers",
+        "isaaclab_newton.sim",
+        "isaaclab_newton.sim.views",
         "isaaclab_newton.sensors",
         "isaaclab_newton.sensors.contact_sensor",
         "isaaclab_newton.sensors.frame_transformer",

@@ -2486,6 +2486,150 @@ def test_body_q_consistent_after_root_write(num_articulations, device, articulat
             f"body_q was stale when collide() ran: diff={diff:.4f}m, jq={jq_root.tolist()}, bq={bq_root.tolist()}"
         )
 
+@pytest.mark.parametrize("add_ground_plane", [True])
+@pytest.mark.parametrize("num_articulations", [1, 2])
+@pytest.mark.parametrize("device", ["cuda:0", "cpu"])
+@pytest.mark.parametrize("articulation_type", ["panda"])
+@pytest.mark.isaacsim_ci
+def test_set_material_properties(sim, num_articulations, device, add_ground_plane, articulation_type):
+    """Test getting and setting material properties (friction/restitution) of articulation shapes."""
+    articulation_cfg = generate_articulation_cfg(articulation_type=articulation_type)
+    articulation, _ = generate_articulation(
+        articulation_cfg=articulation_cfg, num_articulations=num_articulations, device=device
+    )
+
+    # Play the simulator
+    sim.reset()
+
+    # Get actual number of shapes from the articulation
+    num_shapes = articulation.num_shapes
+
+    # Test 1: Set all shapes using index method (passing shape_ids explicitly)
+    shape_ids = torch.arange(num_shapes, dtype=torch.int32, device=device)
+    env_ids = torch.arange(num_articulations, dtype=torch.int32, device=device)
+    friction = torch.empty(num_articulations, num_shapes, device=device).uniform_(0.4, 0.8)
+    restitution = torch.empty(num_articulations, num_shapes, device=device).uniform_(0.0, 0.2)
+
+    articulation.set_friction_index(friction=friction, shape_ids=shape_ids, env_ids=env_ids)
+    articulation.set_restitution_index(restitution=restitution, shape_ids=shape_ids, env_ids=env_ids)
+
+    # Simulate physics
+    sim.step()
+    articulation.update(sim.cfg.dt)
+
+    # Get material properties via internal bindings (for test verification only)
+    mu = wp.to_torch(articulation.data._sim_bind_shape_material_mu)
+    restitution_check = wp.to_torch(articulation.data._sim_bind_shape_material_restitution)
+
+    # Check if material properties are set correctly
+    torch.testing.assert_close(mu, friction)
+    torch.testing.assert_close(restitution_check, restitution)
+
+    # Test 2: Set subset of shapes using index method
+    if num_shapes > 1:
+        subset_shape_ids = torch.tensor([0], dtype=torch.int32, device=device)
+        subset_friction = torch.empty(num_articulations, 1, device=device).uniform_(0.1, 0.2)
+        subset_restitution = torch.empty(num_articulations, 1, device=device).uniform_(0.5, 0.6)
+
+        articulation.set_friction_index(friction=subset_friction, shape_ids=subset_shape_ids, env_ids=env_ids)
+        articulation.set_restitution_index(restitution=subset_restitution, shape_ids=subset_shape_ids, env_ids=env_ids)
+
+        sim.step()
+        articulation.update(sim.cfg.dt)
+
+        # Check only the subset was updated
+        mu_updated = wp.to_torch(articulation.data._sim_bind_shape_material_mu)
+        restitution_updated = wp.to_torch(articulation.data._sim_bind_shape_material_restitution)
+        torch.testing.assert_close(mu_updated[:, 0:1], subset_friction)
+        torch.testing.assert_close(restitution_updated[:, 0:1], subset_restitution)
+
+
+@pytest.mark.parametrize("num_articulations", [2])
+@pytest.mark.parametrize("device", ["cuda:0"])
+@pytest.mark.parametrize("articulation_type", ["anymal"])
+def test_body_q_consistent_after_root_write(num_articulations, device, articulation_type):
+    """Test that body_q is fresh when collide() runs after a root pose write.
+
+    Regression test for a NaN bug where collide() used stale body_q after env
+    reset because eval_fk was not called between write_root_pose and collide.
+
+    Uses ``use_mujoco_contacts=False`` so the Newton collision pipeline is
+    active, then patches ``_simulate_physics_only`` to capture body_q at
+    the moment collide() is called and asserts it matches joint_q.
+    """
+    from unittest.mock import patch
+    from isaaclab_newton.physics import NewtonCollisionPipelineCfg
+
+    sim_cfg = SimulationCfg(
+        dt=1 / 200,
+        physics=NewtonCfg(
+            solver_cfg=MJWarpSolverCfg(
+                njmax=70, nconmax=70, integrator="implicitfast",
+                use_mujoco_contacts=False,
+            ),
+            collision_cfg=NewtonCollisionPipelineCfg(),
+            num_substeps=1,
+            use_cuda_graph=False,
+        ),
+    )
+    with build_simulation_context(sim_cfg=sim_cfg, device=device) as sim:
+        sim._app_control_on_stop_handle = None
+        articulation_cfg = generate_articulation_cfg(articulation_type=articulation_type)
+        articulation, env_pos = generate_articulation(articulation_cfg, num_articulations, device)
+
+        sim.reset()
+
+        state = SimulationManager.get_state_0()
+        model = SimulationManager.get_model()
+        jc_starts = model.joint_coord_world_start.numpy()
+        body_starts = model.body_world_start.numpy()
+
+        for _ in range(5):
+            sim.step()
+            articulation.update(sim.cfg.dt)
+
+        # Teleport env 0 by 10m (simulating a reset)
+        new_pose = wp.to_torch(articulation.data.default_root_pose).clone()
+        new_pose[0, 0] += 10.0
+        new_pose[0, 1] += 5.0
+        articulation.write_root_pose_to_sim_index(
+            root_pose=new_pose[0:1],
+            env_ids=torch.tensor([0], device=device, dtype=torch.int32),
+        )
+
+        assert SimulationManager._fk_dirty, (
+            "invalidate_fk() was not called by write_root_pose_to_sim_index"
+        )
+
+        # Patch _simulate_physics_only to capture body_q before collide runs
+        captured = {}
+        original_simulate = SimulationManager._simulate_physics_only.__func__
+
+        @classmethod  # type: ignore[misc]
+        def _patched_simulate(cls):
+            if cls._needs_collision_pipeline:
+                bq = wp.to_torch(cls._state_0.body_q)
+                jq = wp.to_torch(cls._state_0.joint_q)
+                b0 = int(body_starts[0])
+                jc0 = int(jc_starts[0])
+                captured["bq_root"] = bq[b0, :3].clone()
+                captured["jq_root"] = jq[jc0 : jc0 + 3].clone()
+            original_simulate(cls)
+
+        with patch.object(SimulationManager, "_simulate_physics_only", _patched_simulate):
+            sim.step()
+        articulation.update(sim.cfg.dt)
+
+        assert not SimulationManager._fk_dirty, "_fk_dirty was not cleared after sim.step()"
+        assert captured, "collision pipeline did not run — _needs_collision_pipeline is False"
+
+        bq_root = captured["bq_root"]
+        jq_root = captured["jq_root"]
+        diff = (jq_root - bq_root).abs().max().item()
+        assert diff < 0.01, (
+            f"body_q was stale when collide() ran: diff={diff:.4f}m, jq={jq_root.tolist()}, bq={bq_root.tolist()}"
+        )
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--maxfail=1"])

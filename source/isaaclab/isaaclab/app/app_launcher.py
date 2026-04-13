@@ -29,6 +29,10 @@ with contextlib.suppress(ModuleNotFoundError):
     from isaacsim import SimulationApp
 
 from isaaclab.app.settings_manager import get_settings_manager, initialize_carb_settings
+from isaaclab.rendering_mode.rendering_mode_utils import (
+    CLI_RENDERING_MODE_PROFILE_PATH,
+    apply_rendering_mode_preset,
+)
 
 # import logger
 logger = logging.getLogger(__name__)
@@ -446,9 +450,8 @@ class AppLauncher:
             action=ExplicitAction,
             choices={"performance", "balanced", "quality"},
             help=(
-                "Sets the rendering mode. Preset settings files can be found in apps/rendering_modes."
-                ' Can be "performance", "balanced", or "quality".'
-                " Individual settings can be overwritten by using the RenderCfg class."
+                "When passed, selects RenderingModeCfg presets for overwriting rendering settings of all Renderers"
+                "When passed, selects RenderingModeCfg presets for overwriting rendering settings of all Renderers "
             ),
         )
         arg_group.add_argument(
@@ -701,7 +704,7 @@ class AppLauncher:
         # the bool of headless_arg to avoid messy string processing,
         headless_env = int(os.environ.get("HEADLESS", 0))
         headless_arg = launcher_args.pop("headless", AppLauncher._APPLAUNCHER_CFG_INFO["headless"][1])
-        headless_arg_explicit = launcher_args.pop("headless_explicit", False)
+        headless_arg_explicit = bool(launcher_args.pop("headless_explicit", False))
         headless_valid_vals = {0, 1}
         # Value checking on HEADLESS
         if headless_env not in headless_valid_vals:
@@ -1116,6 +1119,7 @@ class AppLauncher:
 
     def _set_rendering_mode_settings(self, launcher_args: dict) -> None:
         """Store RTX rendering mode in settings."""
+        rendering_mode_explicit = launcher_args.pop("rendering_mode_explicit", False)
         rendering_mode = launcher_args.get("rendering_mode")
 
         if rendering_mode is None:
@@ -1124,7 +1128,24 @@ class AppLauncher:
                 return
             rendering_mode = ""
 
-        get_settings_manager().set_string("/isaaclab/rendering/rendering_mode", rendering_mode)
+        settings = get_settings_manager()
+        settings.set_string(CLI_RENDERING_MODE_PROFILE_PATH, rendering_mode)
+        settings.set_bool("/isaaclab/rendering/rendering_mode/explicit", bool(rendering_mode_explicit))
+
+        # Apply built-in Kit presets at launch so RTX matches the CLI before SimulationContext runs.
+        if (
+            rendering_mode_explicit
+            and rendering_mode in {"performance", "balanced", "quality"}
+            and settings.is_omniverse_mode
+        ):
+            try:
+                apply_rendering_mode_preset(settings.set, rendering_mode)
+            except Exception as e:
+                logger.warning(
+                    "Could not apply Kit rendering preset %r to carb settings at launch: %s",
+                    rendering_mode,
+                    e,
+                )
 
     def _set_animation_recording_settings(self, launcher_args: dict) -> None:
         """Store animation recording settings in settings."""

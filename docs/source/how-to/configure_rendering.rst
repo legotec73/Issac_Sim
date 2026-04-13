@@ -17,30 +17,52 @@ Adjust and fine-tune rendering to achieve the ideal balance for your workflow.
 Selecting a Rendering Mode
 --------------------------
 
-Rendering modes can be selected in 2 ways.
+Note, at present, rendering-mode profiles are supported for Kit Visualizers and RTX based Renderers
 
-1. using the ``rendering_mode`` input class argument in :class:`~sim.RenderCfg`
+You can pick ``performance``, ``balanced``, or ``quality`` (or a custom name you added under
+:attr:`~sim.SimulationCfg.rendering_mode_cfgs`) in a few places: from the **command line**, through **visualizer configs**, or
+through **renderer configs**.
 
-   .. code-block:: python
-
-     # for an example of how this can be used, checkout the tutorial script
-     # scripts/tutorials/00_sim/set_rendering_mode.py
-     render_cfg = sim_utils.RenderCfg(rendering_mode="performance")
-
-2. using the ``--rendering_mode`` CLI argument, which takes precedence over the ``rendering_mode`` argument in :class:`~sim.RenderCfg`.
+1. **Command Line.** ``--rendering_mode`` sets the mode at launch and overrides visualizer and RTX camera renderer
+   config settings when you pass it.
 
    .. code-block:: bash
 
-     ./isaaclab.sh -p scripts/tutorials/00_sim/set_rendering_mode.py --rendering_mode {performance/balanced/quality}
+      ./isaaclab.sh -p scripts/tutorials/00_sim/set_rendering_mode.py --rendering_mode {performance/balanced/quality}
 
+2. **Visualizer Configs.** From a Visualizer Config, set the ``rendering_mode`` field to a profile name defined by the
+   the RenderingMode Configs. There are 3 presets: ``performance``, ``balanced``, and ``quality``. Users can also define
+   custom profiles by adding a named entry to :attr:`~sim.SimulationCfg.rendering_mode_cfgs` (see **Overriding Rendering Mode Settings**
+   below). Rendering Modes of Visualizers are set to performance by default.
 
-Note, the ``rendering_mode`` defaults to ``balanced``.
-However, in the case where the launcher argument ``--enable_cameras`` is not set, then
-the default ``rendering_mode`` is not applied and, instead, the default kit rendering settings are used.
+   .. code-block:: python
+      # Set KitVisualizer to balanced rendering mode
+      sim_cfg = sim_utils.SimulationCfg(
+          visualizer_cfgs=[
+              KitVisualizerCfg(
+                  rendering_mode="balanced",
+              ),
+          ],
+      )
 
+3. **Renderer Configs.** Similar to Visualizer Configs, from a Renderer Config, set the ``rendering_mode`` field to a profile
+   name defined by the RenderingMode Configs. Rendering Modes of Renderers are set to None by default, which uses the native rendering settings of the workflow.
+
+   .. code-block:: python
+      # Set RTX Renderer to quality rendering mode.
+      camera_cfg = CameraCfg(
+          prim_path="/World/envs/env_.*/Camera",
+          height=480,
+          width=640,
+          renderer_cfg=IsaacRtxRendererCfg(rendering_mode="quality"),
+      )
+
+.. note::
+   If ``rendering_mode=None``, Isaac Lab uses the native rendering settings of the workflow
 
 Example renders from the ``set_rendering_mode.py`` script.
-To help assess rendering, the example scene includes some reflections, translucency, direct and ambient lighting, and several material types.
+To help assess rendering, the example scene includes reflections, translucency,
+direct and ambient lighting, and several material types.
 
 -  Quality Mode
 
@@ -60,95 +82,97 @@ To help assess rendering, the example scene includes some reflections, transluce
       :width: 100%
       :alt: Performance Rendering Mode Example
 
-Overwriting Specific Rendering Settings
----------------------------------------
+Overriding Rendering Mode Settings
+----------------------------------
 
-Preset rendering settings can be overwritten via the :class:`~sim.RenderCfg` class.
+Preset rendering settings can be overwritten via
+:class:`~isaaclab.rendering_mode.RenderingModeCfg`.
 
-There are 2 ways to provide settings that overwrite presets.
+The built-in ``rendering_mode_preset`` field only accepts ``performance``, ``balanced``, or ``quality``; those map to
+fixed RTX baselines in ``isaaclab.rendering_mode.rendering_mode_presets``.
 
-1. :class:`~sim.RenderCfg` supports overwriting specific settings via user-friendly setting names that map to underlying RTX settings.
-   For example:
+Rendering settings can be customized by either overwriting
+specific settings of presets via ``kit_*`` fields (option 1) or by defining and adding a new **named profile** to :attr:`~sim.SimulationCfg.rendering_mode_cfgs` (option 2).
+
+1. :class:`~isaaclab.rendering_mode.RenderingModeCfg` supports overwriting specific settings via explicit
+   ``kit_*`` fields that map to underlying RTX settings.
 
    .. code-block:: python
-
-      render_cfg = sim_utils.RenderCfg(
-         rendering_mode="performance",
-         # user friendly setting overwrites
-         enable_translucency=True, # defaults to False in performance mode
-         enable_reflections=True, # defaults to False in performance mode
-         dlss_mode="3", # defaults to 1 in performance mode
+      mode_cfg = RenderingModeCfg(
+          rendering_mode_preset="performance",
+          # explicit field overrides
+          kit_enable_translucency=True,  # defaults to False in performance mode
+          kit_enable_reflections=True,   # defaults to False in performance mode
+          kit_dlss_mode=3,               # defaults to 0 in performance mode
       )
 
-   List of user-friendly settings.
+   List of Kit settings.
 
    .. table::
       :widths: 25 75
 
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_translucency        | Bool. Enables translucency for specular transmissive surfaces such as    |
-      |                            | glass at the cost of some performance.                                   |
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_reflections         | Bool. Enables reflections at the cost of some performance.               |
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_global_illumination | Bool. Enables Diffused Global Illumination at the cost of some           |
-      |                            | performance.                                                             |
-      +----------------------------+--------------------------------------------------------------------------+
-      | antialiasing_mode          | Literal["Off", "FXAA", "DLSS", "TAA", "DLAA"].                           |
-      |                            |                                                                          |
-      |                            | DLSS: Boosts performance by using AI to output higher resolution frames  |
-      |                            | from a lower resolution input. DLSS samples multiple lower resolution    |
-      |                            | images and uses motion data and feedback from prior frames to reconstruct|
-      |                            | native quality images.                                                   |
-      |                            | DLAA: Provides higher image quality with an AI-based anti-aliasing       |
-      |                            | technique. DLAA uses the same Super Resolution technology developed for  |
-      |                            | DLSS, reconstructing a native resolution image to maximize image quality.|
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_dlssg               | Bool. Enables the use of DLSS-G. DLSS Frame Generation boosts performance|
-      |                            | by using AI to generate more frames. This feature requires an Ada        |
-      |                            | Lovelace architecture GPU and can hurt performance due to additional     |
-      |                            | thread-related activities.                                               |
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_dl_denoiser         | Bool. Enables the use of a DL denoiser, which improves the quality of    |
-      |                            | renders at the cost of performance.                                      |
-      +----------------------------+--------------------------------------------------------------------------+
-      | dlss_mode                  | Literal[0, 1, 2, 3]. For DLSS anti-aliasing, selects the performance/    |
-      |                            | quality tradeoff mode. Valid values are 0 (Performance), 1 (Balanced),   |
-      |                            | 2 (Quality), or 3 (Auto).                                                |
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_direct_lighting     | Bool. Enable direct light contributions from lights.                     |
-      +----------------------------+--------------------------------------------------------------------------+
-      | samples_per_pixel          | Int. Defines the Direct Lighting samples per pixel. Higher values        |
-      |                            | increase the direct lighting quality at the cost of performance.         |
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_shadows             | Bool. Enables shadows at the cost of performance. When disabled, lights  |
-      |                            | will not cast shadows.                                                   |
-      +----------------------------+--------------------------------------------------------------------------+
-      | enable_ambient_occlusion   | Bool. Enables ambient occlusion at the cost of some performance.         |
-      +----------------------------+--------------------------------------------------------------------------+
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_translucency            | Bool. Enables translucency for specular transmissive surfaces such as   |
+      |                                    | glass at the cost of some performance.                                  |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_reflections             | Bool. Enables reflections at the cost of some performance.              |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_global_illumination     | Bool. Enables Diffuse Global Illumination at the cost of some           |
+      |                                    | performance.                                                            |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_antialiasing_mode              | Literal["Off", "FXAA", "DLSS", "TAA", "DLAA"].                          |
+      |                                    | DLSS boosts performance by reconstructing higher-resolution frames.      |
+      |                                    | DLAA prioritizes image quality using the same SR technology as DLSS.    |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_dlssg                   | Bool. Enables DLSS-G frame generation (Ada Lovelace GPU required).      |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_dl_denoiser             | Bool. Enables DL denoiser (quality up, performance down).               |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_dlss_mode                      | Literal[0, 1, 2, 3] = Performance, Balanced, Quality, Auto.             |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_direct_lighting         | Bool. Enables direct light contributions from lights.                   |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_samples_per_pixel              | Int. Direct lighting samples-per-pixel (higher = better, slower).       |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_shadows                 | Bool. Enables shadows at performance cost.                              |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_enable_ambient_occlusion       | Bool. Enables ambient occlusion at performance cost.                    |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_dome_light_upper_lower_strategy | Literal[0, 3, 4]. Maps to ``/rtx/domeLight/upperLowerStrategy`` (dome   |
+      |                                    | light upper/lower hemisphere handling; see Omniverse RTX docs for     |
+      |                                    | semantics of each value).                                             |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_disocclusion_scale             | Float. Aggressiveness of disocclusion handling for tiled rendering      |
+      |                                    | (maps to ``/rtx/aovConverter/disocclusionScale``).                      |
+      +------------------------------------+-------------------------------------------------------------------------+
+      | kit_nre_compositing_renderer_hints | Int. NRE compositing hint (Isaac Lab apps use ``3``). Maps to           |
+      |                                    | ``/omni/rtx/nre/compositing/rendererHints``.                            |
+      +------------------------------------+-------------------------------------------------------------------------+
 
 
-2. For more control, :class:`~sim.RenderCfg` allows you to overwrite any RTX setting by using the ``carb_settings`` argument.
-
-   Examples of RTX settings can be found from within the repo, in the render mode preset files located in ``apps/rendering_modes``.
-
-   In addition, the full NVIDIA RTX renderer documentation can be found at
-   https://docs.omniverse.nvidia.com/materials-and-rendering/latest/rtx-renderer.html.
-
-   An example usage of ``carb_settings``.
+2. If you need a custom profile, define your own named entry in
+   :attr:`~sim.SimulationCfg.rendering_mode_cfgs` and reference that name from ``KitVisualizerCfg.rendering_mode``
+   (:mod:`isaaclab_physx.visualizers`) and/or ``camera_cfg.renderer_cfg.rendering_mode`` (RTX renderers under
+   :mod:`isaaclab_physx.renderers`).
 
    .. code-block:: python
-
-      render_cfg = sim_utils.RenderCfg(
-         rendering_mode="quality",
-         # carb setting overwrites
-         carb_settings={
-            "rtx.translucency.enabled": False,
-            "rtx.reflections.enabled": False,
-            "rtx.domeLight.upperLowerStrategy": 3,
-         }
+      sim_cfg = sim_utils.SimulationCfg(
+          rendering_mode_cfgs={
+              "my_profile": RenderingModeCfg(
+                  rendering_mode_preset="balanced",
+                  kit_enable_reflections=True,
+                  kit_dlss_mode=2,
+              ),
+          },
+          visualizer_cfgs=[KitVisualizerCfg(rendering_mode="my_profile")],
       )
 
+      camera_cfg = CameraCfg(
+          prim_path="/World/envs/env_.*/Camera",
+          height=480,
+          width=640,
+          renderer_cfg=IsaacRtxRendererCfg(rendering_mode="my_profile"),
+      )
 
 Current Limitations
 -------------------

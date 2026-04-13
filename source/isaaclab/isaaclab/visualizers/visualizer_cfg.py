@@ -59,7 +59,13 @@ class VisualizerCfg:
     """If env_filter_mode='env_ids', only these env indices are shown.
 
     This improves performance, particularly for large-scale training, by reducing scene updates sent to visualizers.
-    Note, OV visualizer only applies a cosmetic visibility toggle (no performance gain).
+    Note, the Kit visualizer only applies a cosmetic visibility toggle (no performance gain).
+    """
+
+    rendering_mode: str | None = None
+    """Name of the rendering mode profile for selecting rendering settings.
+
+    Set to None by default, which uses the native rendering settings of the workflow.
     """
 
     def get_visualizer_type(self) -> str | None:

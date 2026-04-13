@@ -53,19 +53,19 @@ class NewtonVisualizerCfg(VisualizerCfg):
     """Show center of mass visualization."""
 
     enable_shadows: bool = True
-    """Enable shadow rendering."""
+    """Enable shadow rendering in the Newton GL viewer."""
 
     enable_sky: bool = True
-    """Enable sky rendering."""
+    """Enable sky gradient rendering."""
 
     enable_wireframe: bool = False
-    """Enable wireframe rendering."""
+    """Enable wireframe overlay."""
 
     sky_upper_color: tuple[float, float, float] = (0.2, 0.4, 0.6)
-    """Sky upper color RGB [0,1]."""
+    """Upper sky gradient color (RGB)."""
 
     sky_lower_color: tuple[float, float, float] = (0.5, 0.6, 0.7)
-    """Sky lower color RGB [0,1]."""
+    """Lower sky gradient color (RGB)."""
 
     light_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
-    """Light color RGB [0,1]."""
+    """Directional light color (RGB)."""

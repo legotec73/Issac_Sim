@@ -125,7 +125,6 @@ class SettingsManager:
             The value at the path, or default if not found
         """
         if self._use_carb and self._carb_settings is not None:
-            # Delegate to carb.settings
             value = self._carb_settings.get(path)
             return value if value is not None else default
         else:

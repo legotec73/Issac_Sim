@@ -1,6 +1,46 @@
 Changelog
 ---------
 
+0.5.12 (2026-04-10)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :class:`~isaaclab_newton.physics.SDFCfg` for configuring SDF-based mesh
+  collisions via Newton's ``mesh.build_sdf()`` API. Supports per-body and per-shape
+  regex pattern matching, per-pattern resolution overrides, and optional creation of
+  collision shapes from visual meshes.
+* Added hydroelastic shape enablement fields
+  (:attr:`~isaaclab_newton.physics.SDFCfg.k_hydro`,
+  :attr:`~isaaclab_newton.physics.SDFCfg.hydroelastic_shape_patterns`) on
+  :class:`~isaaclab_newton.physics.SDFCfg`.
+* Added missing hydroelastic pipeline parameters to
+  :class:`~isaaclab_newton.physics.HydroelasticSDFCfg`: ``moment_matching``,
+  ``buffer_mult_broad``, ``buffer_mult_iso``, ``buffer_mult_contact``, ``grid_size``.
+* Added SDF pattern skip in the Newton cloner to preserve original triangle
+  meshes for shapes that will use SDF collision.
+
+
+0.5.11 (2026-04-09)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :class:`~isaaclab_newton.physics.NewtonCollisionPipelineCfg` to expose Newton collision pipeline parameters via
+  :attr:`~isaaclab_newton.physics.NewtonCfg.collision_cfg`.
+* Added :attr:`~isaaclab_newton.physics.MJWarpSolverCfg.tolerance` for solver convergence control.
+
+Fixed
+^^^^^
+
+* Fixed truthiness check on hydroelastic config dict in collision pipeline
+  initialization. An explicit ``is not None`` check is now used so that
+  :class:`~isaaclab_newton.physics.newton_collision_cfg.HydroelasticSDFCfg`
+  with all-default values is no longer silently skipped.
+
+
 0.5.10 (2026-04-05)
 ~~~~~~~~~~~~~~~~~~~
 

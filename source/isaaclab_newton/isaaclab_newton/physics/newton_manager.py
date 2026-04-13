@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import inspect
 import logging
+import re
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -37,6 +38,8 @@ from isaaclab.utils.timer import Timer
 
 if TYPE_CHECKING:
     from isaaclab.sim.simulation_context import SimulationContext
+
+    from .newton_collision_cfg import NewtonCollisionPipelineCfg
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +94,7 @@ class NewtonManager(PhysicsManager):
     _contacts: Contacts | None = None
     _needs_collision_pipeline: bool = False
     _collision_pipeline = None
+    _collision_cfg: NewtonCollisionPipelineCfg | None = None
     _newton_contact_sensors: dict = {}  # Maps sensor_key to NewtonContactSensor
     _report_contacts: bool = False
     _fk_dirty: bool = False
@@ -365,6 +369,7 @@ class NewtonManager(PhysicsManager):
         cls._contacts = None
         cls._needs_collision_pipeline = False
         cls._collision_pipeline = None
+        cls._collision_cfg = None
         cls._newton_contact_sensors = {}
         cls._report_contacts = False
         cls._fk_dirty = False
@@ -386,6 +391,217 @@ class NewtonManager(PhysicsManager):
     def add_model_change(cls, change: SolverNotifyFlags) -> None:
         """Register a model change to notify the solver."""
         cls._model_changes.add(change)
+
+    @staticmethod
+    def _build_sdf_on_mesh(mesh, sdf_cfg, res_overrides, label: str) -> bool:
+        """Build SDF on a mesh, resolving per-pattern resolution overrides.
+
+        Args:
+            mesh: Newton mesh object to build SDF on.
+            sdf_cfg: The active :class:`SDFCfg` instance.
+            res_overrides: Compiled ``(pattern, resolution)`` pairs, or ``None``.
+            label: Shape label used for pattern resolution matching.
+
+        Returns:
+            ``True`` if SDF was built, ``False`` if skipped (no mesh source).
+        """
+        if mesh is None:
+            logger.warning(f"SDF: shape '{label}' matched but has no mesh source. Skipping SDF build.")
+            return False
+        if mesh.sdf is not None:
+            mesh.clear_sdf()
+        resolution = sdf_cfg.max_resolution
+        if res_overrides is not None:
+            for pat, res in res_overrides:
+                if pat.search(label):
+                    resolution = res
+                    break
+        sdf_kwargs: dict = dict(narrow_band_range=sdf_cfg.narrow_band_range)
+        if resolution is not None:
+            sdf_kwargs["max_resolution"] = resolution
+        if sdf_cfg.target_voxel_size is not None:
+            sdf_kwargs["target_voxel_size"] = sdf_cfg.target_voxel_size
+        mesh.build_sdf(**sdf_kwargs)
+        return True
+
+    @classmethod
+    def _create_sdf_collision_from_visual(
+        cls, builder: ModelBuilder, sdf_shape_indices: set[int], sdf_cfg, res_overrides, hydro_patterns=None
+    ):
+        """Create collision shapes from visual meshes for matched bodies lacking collision geometry.
+
+        Args:
+            builder: Newton model builder to modify.
+            sdf_shape_indices: Shape indices that matched SDF patterns.
+            sdf_cfg: The active :class:`SDFCfg` instance.
+            res_overrides: Compiled ``(pattern, resolution)`` pairs, or ``None``.
+            hydro_patterns: Compiled hydroelastic shape patterns, or ``None``
+                (meaning all shapes get hydroelastic if ``k_hydro`` is set).
+
+        Returns:
+            Tuple of ``(num_added, num_hydro)`` counts.
+        """
+        from newton import ShapeFlags
+
+        matched_bodies: set[int] = {builder.shape_body[si] for si in sdf_shape_indices}
+        bodies_with_collision: set[int] = set()
+        for si in range(builder.shape_count):
+            if builder.shape_flags[si] & ShapeFlags.COLLIDE_SHAPES and builder.shape_body[si] in matched_bodies:
+                bodies_with_collision.add(builder.shape_body[si])
+
+        num_added = 0
+        num_hydro = 0
+        for body_idx in matched_bodies - bodies_with_collision:
+            visual_si = None
+            for si in sdf_shape_indices:
+                if builder.shape_body[si] == body_idx and builder.shape_source[si] is not None:
+                    visual_si = si
+                    break
+            if visual_si is None:
+                body_lbl = builder.body_label[body_idx]
+                logger.warning(f"SDF: body '{body_lbl}' matched but has no visual mesh to create collision from.")
+                continue
+
+            mesh = builder.shape_source[visual_si]
+            cls._build_sdf_on_mesh(mesh, sdf_cfg, res_overrides, builder.shape_label[visual_si])
+
+            # Determine hydroelastic for this shape (respecting pattern filter)
+            shape_lbl = builder.shape_label[visual_si]
+            enable_hydro = False
+            if sdf_cfg.k_hydro is not None:
+                enable_hydro = hydro_patterns is None or any(p.search(shape_lbl) for p in hydro_patterns)
+
+            shape_cfg_kwargs: dict = dict(
+                density=0.0,
+                has_shape_collision=True,
+                has_particle_collision=True,
+                is_visible=False,
+            )
+            if sdf_cfg.margin is not None:
+                shape_cfg_kwargs["margin"] = sdf_cfg.margin
+            if enable_hydro:
+                shape_cfg_kwargs["is_hydroelastic"] = True
+                shape_cfg_kwargs["kh"] = sdf_cfg.k_hydro
+
+            body_lbl = builder.body_label[body_idx]
+            builder.add_shape_mesh(
+                body=body_idx,
+                xform=builder.shape_transform[visual_si],
+                mesh=mesh,
+                scale=builder.shape_scale[visual_si],
+                cfg=ModelBuilder.ShapeConfig(**shape_cfg_kwargs),
+                label=f"{body_lbl}/sdf_collision",
+            )
+            num_added += 1
+            if enable_hydro:
+                num_hydro += 1
+
+        return num_added, num_hydro
+
+    @classmethod
+    def _apply_sdf_config(cls, builder: ModelBuilder):
+        """Apply SDF collision and optional hydroelastic flags to matching mesh shapes.
+
+        Reads :class:`SDFCfg` from the active physics config. Collects shapes
+        matching body/shape regex patterns, builds SDF on their meshes, and
+        optionally sets the ``HYDROELASTIC`` flag with :attr:`SDFCfg.k_hydro`.
+
+        Args:
+            builder: Newton model builder to modify (before finalization).
+        """
+        from newton import GeoType, ShapeFlags
+
+        cfg = PhysicsManager._cfg
+        if cfg is None:
+            return
+        sdf_cfg = cfg.sdf_cfg  # type: ignore[union-attr]
+        if sdf_cfg is None:
+            return
+
+        if sdf_cfg.max_resolution is None and sdf_cfg.target_voxel_size is None:
+            logger.warning("SDFCfg provided but neither max_resolution nor target_voxel_size is set. SDF disabled.")
+            return
+
+        # Compile patterns (with validation)
+        def _compile(patterns: list[str] | None, field: str) -> list[re.Pattern] | None:
+            if not patterns:
+                return None
+            compiled = []
+            for i, p in enumerate(patterns):
+                try:
+                    compiled.append(re.compile(p))
+                except re.error as e:
+                    raise ValueError(f"Invalid regex in SDFCfg.{field}[{i}]: {p!r} — {e}") from e
+            return compiled
+
+        body_patterns = _compile(sdf_cfg.body_patterns, "body_patterns")
+        shape_patterns = _compile(sdf_cfg.shape_patterns, "shape_patterns")
+        res_overrides = None
+        if sdf_cfg.pattern_resolutions:
+            res_overrides = []
+            for p, r in sdf_cfg.pattern_resolutions.items():
+                try:
+                    res_overrides.append((re.compile(p), r))
+                except re.error as e:
+                    raise ValueError(f"Invalid regex in SDFCfg.pattern_resolutions key {p!r} — {e}") from e
+        hydro_patterns = None
+        if sdf_cfg.k_hydro is not None:
+            hydro_patterns = _compile(sdf_cfg.hydroelastic_shape_patterns, "hydroelastic_shape_patterns")
+
+        if body_patterns is None and shape_patterns is None:
+            logger.warning("SDFCfg has no body_patterns or shape_patterns set. No shapes will receive SDF.")
+            return
+
+        # Build reverse map: body_idx -> [mesh shape indices]
+        body_to_shapes: dict[int, list[int]] = {}
+        for si in range(builder.shape_count):
+            if builder.shape_type[si] == GeoType.MESH:
+                body_to_shapes.setdefault(builder.shape_body[si], []).append(si)
+
+        sdf_shape_indices: set[int] = set()
+
+        if body_patterns is not None:
+            for body_idx in range(len(builder.body_label)):
+                if any(p.search(builder.body_label[body_idx]) for p in body_patterns):
+                    sdf_shape_indices.update(body_to_shapes.get(body_idx, []))
+
+        if shape_patterns is not None:
+            for shape_indices in body_to_shapes.values():
+                for si in shape_indices:
+                    if any(p.search(builder.shape_label[si]) for p in shape_patterns):
+                        sdf_shape_indices.add(si)
+
+        # Patch existing collision meshes
+        num_patched = 0
+        num_hydro = 0
+        for si in sdf_shape_indices:
+            if not (builder.shape_flags[si] & ShapeFlags.COLLIDE_SHAPES):
+                continue
+            if not cls._build_sdf_on_mesh(builder.shape_source[si], sdf_cfg, res_overrides, builder.shape_label[si]):
+                continue
+            if sdf_cfg.margin is not None:
+                builder.shape_margin[si] = sdf_cfg.margin
+            if sdf_cfg.k_hydro is not None:
+                apply_hydro = hydro_patterns is None or any(p.search(builder.shape_label[si]) for p in hydro_patterns)
+                if apply_hydro:
+                    builder.shape_flags[si] |= ShapeFlags.HYDROELASTIC
+                    builder.shape_material_kh[si] = sdf_cfg.k_hydro
+                    num_hydro += 1
+            num_patched += 1
+
+        # Optionally create collision shapes from visual meshes
+        num_added = 0
+        if sdf_cfg.use_visual_meshes:
+            num_added, hydro_from_visual = cls._create_sdf_collision_from_visual(
+                builder, sdf_shape_indices, sdf_cfg, res_overrides, hydro_patterns
+            )
+            num_hydro += hydro_from_visual
+
+        hydro_msg = f", {num_hydro} hydroelastic shape(s)" if sdf_cfg.k_hydro is not None else ""
+        logger.info(
+            f"SDF config: {num_added} collision shape(s) added, {num_patched} existing shape(s) patched{hydro_msg}. "
+            f"(max_resolution={sdf_cfg.max_resolution}, narrow_band={sdf_cfg.narrow_band_range})"
+        )
 
     @classmethod
     def invalidate_fk(cls) -> None:
@@ -520,6 +736,7 @@ class NewtonManager(PhysicsManager):
 
             cls._num_envs = len(env_paths)
 
+        cls._apply_sdf_config(builder)
         cls.set_builder(builder)
 
     @classmethod
@@ -532,7 +749,22 @@ class NewtonManager(PhysicsManager):
         if cls._needs_collision_pipeline:
             # Newton collision pipeline: create pipeline and generate contacts
             if cls._collision_pipeline is None:
-                cls._collision_pipeline = CollisionPipeline(cls._model, broad_phase="explicit")
+                if cls._collision_cfg is not None:
+                    cls._collision_pipeline = CollisionPipeline(cls._model, **cls._collision_cfg.to_pipeline_args())
+                else:
+                    cls._collision_pipeline = CollisionPipeline(cls._model, broad_phase="explicit")
+
+                # Warn if hydroelastic was requested but no shapes qualify
+                hydro_requested = (
+                    cls._collision_cfg is not None and cls._collision_cfg.sdf_hydroelastic_config is not None
+                )
+                if hydro_requested and cls._collision_pipeline.hydroelastic_sdf is None:
+                    logger.warning(
+                        "HydroelasticSDFCfg was set but no hydroelastic shape pairs found. "
+                        "Ensure shapes have SDF built (via SDFCfg with k_hydro set) and that "
+                        "both shapes in each contact pair have the HYDROELASTIC flag."
+                    )
+
             if cls._contacts is None:
                 cls._contacts = cls._collision_pipeline.contacts()
 
@@ -592,20 +824,32 @@ class NewtonManager(PhysicsManager):
             else:
                 raise ValueError(f"Invalid solver type: {cls._solver_type}")
 
+            # Store collision pipeline config
+            cls._collision_cfg = cfg.collision_cfg  # type: ignore[union-attr]
+
             # Determine if we need external collision detection
             # - SolverMuJoCo with use_mujoco_contacts=True: uses internal MuJoCo collision detection
             # - SolverMuJoCo with use_mujoco_contacts=False: needs Newton's unified collision pipeline
             # - Other solvers (XPBD, Featherstone): always need Newton's unified collision pipeline
             if isinstance(cls._solver, SolverMuJoCo):
-                # Handle both dict and object configs
-                if hasattr(solver_cfg, "use_mujoco_contacts"):
-                    use_mujoco_contacts = solver_cfg.use_mujoco_contacts
-                elif isinstance(solver_cfg, dict):
-                    use_mujoco_contacts = solver_cfg.get("use_mujoco_contacts", False)
-                else:
-                    use_mujoco_contacts = getattr(solver_cfg, "use_mujoco_contacts", False)
-                cls._needs_collision_pipeline = not use_mujoco_contacts
+                cls._needs_collision_pipeline = not solver_cfg.use_mujoco_contacts
+                if solver_cfg.use_mujoco_contacts and cls._collision_cfg is not None:
+                    raise ValueError(
+                        "NewtonManager: collision_cfg cannot be set when use_mujoco_contacts=True."
+                        " Either set use_mujoco_contacts=False or remove collision_cfg."
+                    )
             else:
+                cls._needs_collision_pipeline = True
+
+            # Force Newton pipeline when SDF is configured
+            sdf_cfg = cfg.sdf_cfg  # type: ignore[union-attr]
+            has_sdf = (
+                sdf_cfg is not None
+                and (sdf_cfg.body_patterns is not None or sdf_cfg.shape_patterns is not None)
+                and (sdf_cfg.max_resolution is not None or sdf_cfg.target_voxel_size is not None)
+            )
+            if has_sdf and not cls._needs_collision_pipeline:
+                logger.warning("SDF collision requires Newton collision pipeline. Overriding use_mujoco_contacts.")
                 cls._needs_collision_pipeline = True
 
             # Initialize contacts and collision pipeline

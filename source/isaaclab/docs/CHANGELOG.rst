@@ -1,6 +1,17 @@
 Changelog
 ---------
 
+4.6.2 (2026-04-14)
+~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :func:`~isaaclab.utils.warp_torch_cache.clear_warp_torch_cache` to
+  flush all cached ``wp.to_torch()`` tensor views. The function is registered
+  automatically on :attr:`~isaaclab.physics.PhysicsEvent.STOP` so that stale
+  views do not survive a simulation teardown or scene change.
+
 4.6.1 (2026-04-14)
 ~~~~~~~~~~~~~~~~~~
 
@@ -51,6 +62,12 @@ Removed
 * Removed :attr:`~isaaclab.sensors.camera.Camera.render_product_paths`. Render products are
   now managed internally by the renderer backend and are not part of the public API.
 
+=======
+* Added :func:`~isaaclab.utils.warp_torch_cache.clear_warp_torch_cache` to
+  flush all cached ``wp.to_torch()`` tensor views. The function is registered
+  automatically on :attr:`~isaaclab.physics.PhysicsEvent.STOP` so that stale
+  views do not survive a simulation teardown or scene change.
+>>>>>>> f2cc4bcd818 (Add cache invalidation for warp_to_torch on simulation teardown)
 
 4.5.33 (2026-04-13)
 ~~~~~~~~~~~~~~~~~~~
@@ -173,6 +190,20 @@ Added
 
 * Added release version to
   :class:`~isaaclab.test.benchmark.recorders.VersionInfoRecorder` output.
+* Added :func:`~isaaclab.utils.warp_torch_cache.warp_to_torch` utility for cached
+  :func:`warp.to_torch` views on asset data, sensor data, and frame-transformer
+  objects, keyed by the Warp array's memory pointer.  Because ``wp.to_torch``
+  returns a zero-copy view, in-place updates are automatically reflected without
+  cache invalidation; a new conversion only occurs when the buffer is reallocated.
+  Caching can be disabled via
+  :attr:`~isaaclab.sim.SimulationCfg.enable_warp_torch_cache`.
+
+Changed
+^^^^^^^
+
+* Changed all built-in observation, reward, and termination terms in
+  :mod:`isaaclab.envs.mdp` to use :func:`~isaaclab.utils.warp_torch_cache.warp_to_torch`
+  instead of calling :func:`warp.to_torch` on every evaluation.
 
 
 4.5.26 (2026-04-08)

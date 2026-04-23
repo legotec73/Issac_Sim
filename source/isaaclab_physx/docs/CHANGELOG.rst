@@ -1,7 +1,33 @@
 Changelog
 ---------
 
-0.5.21 (2026-04-22)
+0.5.23 (2026-04-22)
+~~~~~~~~~~~~~~~~~~~
+
+Changed
+^^^^^^^
+
+* Updated imports of the PhysX tensors API from ``omni.physics.tensors.impl.api`` to
+  ``omni.physics.tensors.api`` to track the upstream Isaac Sim module relocation
+  (the ``impl`` submodule was removed).
+
+Fixed
+^^^^^
+
+* Fixed a CUDA ``illegal memory access`` (error 700) in
+  :class:`~isaaclab_physx.renderers.IsaacRtxRenderer` that poisoned the entire
+  CUDA context — surfacing later as ``Failed to find forward kernel
+  'reshape_tiled_image'``, ``Failed to get DOF velocities from backend``, and a
+  cascade of ``CUDA error in freeAsync`` failures from ``omni.physx.tensors``
+  and ``omni.rtx``. On the first one or two camera updates, the Replicator
+  annotator can return an empty (size-zero) buffer before RTX has produced any
+  data; the ``reshape_tiled_image`` warp kernel was still launched with
+  ``view_count * height * width`` threads, each of which read past the end of
+  the empty buffer. The renderer now skips the kernel launch when the
+  annotator buffer is empty so the output tensor stays zero-initialised for
+  that frame instead of corrupting the CUDA context.
+
+0.5.22 (2026-04-22)
 ~~~~~~~~~~~~~~~~~~~
 
 Added
@@ -15,6 +41,25 @@ Changed
 
 * Renamed :class:`~isaaclab_physx.sim.views.FabricXformPrimView` to
   :class:`~isaaclab_physx.sim.views.FabricFrameView`. Old name is kept as a deprecated alias.
+
+0.5.21 (2026-04-22)
+~~~~~~~~~~~~~~~~~~~
+
+Fixed
+^^^^^
+
+* Fixed ``Simulation view object is invalidated and cannot be used again to call
+  getDofVelocities`` raised on the first ``scene.update()`` after ``sim.reset()``
+  with recent Isaac Sim ``develop`` builds. Isaac Sim's
+  ``isaacsim.core.simulation_manager.SimulationManager`` recently became reactive
+  to timeline ``STOP`` events (after its ``_on_stop`` was decorated with
+  ``@staticmethod`` upstream), and its ``invalidate_physics()`` was clobbering
+  the shared ``omni.physics.tensors`` simulation view that
+  :class:`~isaaclab_physx.physics.PhysxManager` and PhysX articulation views
+  rely on. The ``isaaclab_physx`` package init now disables the original Isaac
+  Sim ``SimulationManager``'s default timeline/stage callbacks via
+  ``enable_all_default_callbacks(False)`` before swapping the module attribute,
+  so :class:`PhysxManager` is the single owner of the simulation lifecycle.
 
 
 0.5.20 (2026-04-21)

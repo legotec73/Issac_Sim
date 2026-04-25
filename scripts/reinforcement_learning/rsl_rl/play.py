@@ -11,6 +11,7 @@ import importlib.metadata as metadata
 import os
 import sys
 import time
+import logging
 
 import gymnasium as gym
 import torch
@@ -82,6 +83,13 @@ if args_cli.external_callback:
 # argparser and (optionally) the external callback function.
 remaining_args = list_intersection(remaining_args, remaining_args_env_registration)
 sys.argv = [sys.argv[0]] + remaining_args
+
+# Reduce noisy logs from third-party libraries without changing behavior.
+# - onnxscript / onnx_ir: hide DEBUG converter chatter
+# - isaaclab_physx: hide repetitive WARNINGs (e.g., body count mismatch) while keeping errors
+logging.getLogger("onnxscript").setLevel(logging.INFO)
+logging.getLogger("onnx_ir").setLevel(logging.INFO)
+logging.getLogger("isaaclab_physx").setLevel(logging.ERROR)
 
 # Check for installed RSL-RL version
 installed_version = metadata.version("rsl-rl-lib")

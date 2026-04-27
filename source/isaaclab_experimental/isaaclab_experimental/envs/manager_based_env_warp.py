@@ -31,6 +31,7 @@ from isaaclab.envs.utils.io_descriptors import export_articulations_data, export
 from isaaclab.sim import SimulationContext
 from isaaclab.sim.utils import use_stage
 from isaaclab.ui.widgets import ManagerLiveVisualizer
+from isaaclab.utils.io import dump_resolved_cfg
 from isaaclab.utils.seed import configure_seed
 from isaaclab.utils.timer import Timer
 
@@ -229,6 +230,8 @@ class ManagerBasedEnvWarp:
             )
             if self.cfg.num_rerenders_on_reset == 0:
                 self.cfg.num_rerenders_on_reset = 1
+
+        dump_resolved_cfg(self.cfg, getattr(self.cfg, "log_dir", None), logger)
 
     def __del__(self):
         """Cleanup for the environment."""

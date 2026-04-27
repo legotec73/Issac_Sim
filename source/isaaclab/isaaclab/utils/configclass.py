@@ -7,6 +7,7 @@
 
 import dataclasses
 import inspect
+import logging
 import re
 import types
 from collections.abc import Callable
@@ -16,6 +17,8 @@ from typing import Any, ClassVar
 
 from .dict import class_to_dict, update_class_from_dict
 from .string import ResolvableString
+
+_logger = logging.getLogger(__name__)
 
 _CALLABLE_STR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\\.]*:[A-Za-z_][A-Za-z0-9_]*$")
 _CALLABLE_STR_WITH_DIR_RE = re.compile(r"^\{DIR\}(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
@@ -479,6 +482,7 @@ def _custom_post_init(obj):
     proxy type i.e. a read only proxy for mapping objects. The error is thrown when using hierarchical data-classes
     for configuration.
     """
+    _logger.debug("Running _custom_post_init for %s", type(obj).__name__)
     for key in dir(obj):
         # skip dunder members
         if key.startswith("__"):
@@ -494,18 +498,18 @@ def _custom_post_init(obj):
 
 
 def _combined_function(f1: Callable, f2: Callable) -> Callable:
-    """Combine two functions into one.
+    """Combine two functions into one by calling them sequentially.
 
     Args:
-        f1: The first function.
-        f2: The second function.
+        f1: The first function to call (user-defined ``__post_init__``).
+        f2: The second function to call (configclass ``_custom_post_init``).
 
     Returns:
         The combined function.
     """
 
     def _combined(*args, **kwargs):
-        # call both functions
+        _logger.debug("Running __post_init__ for %s", type(args[0]).__name__)
         f1(*args, **kwargs)
         f2(*args, **kwargs)
 

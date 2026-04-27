@@ -28,6 +28,7 @@ from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 from isaaclab.sim.utils.stage import use_stage
 from isaaclab.utils.configclass import resolve_cfg_presets
+from isaaclab.utils.io import dump_resolved_cfg
 from isaaclab.utils.noise import NoiseModel
 from isaaclab.utils.seed import configure_seed
 from isaaclab.utils.timer import Timer
@@ -255,6 +256,9 @@ class DirectMARLEnv(gym.Env):
             if "startup" in self.event_manager.available_modes:
                 self.event_manager.apply(mode="startup")
         self.has_rtx_sensors = self.sim.get_setting("/isaaclab/render/rtx_sensors")
+
+        dump_resolved_cfg(self.cfg, getattr(self.cfg, "log_dir", None), logger)
+
         # print the environment information
         print("[INFO]: Completed setting up the environment...")
 

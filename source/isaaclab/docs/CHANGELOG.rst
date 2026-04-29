@@ -1,6 +1,16 @@
 Changelog
 ---------
 
+0.54.4 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Fixed
+^^^^^
+
+* Fixed articulation meshes freezing visually after Kit GUI pause/resume on Isaac Sim 5.1+
+  by re-attaching the stage on the fabric interface in :meth:`~isaaclab.sim.SimulationContext.step`.
+
+
 0.54.3 (2026-02-04)
 ~~~~~~~~~~~~~~~~~~~
 

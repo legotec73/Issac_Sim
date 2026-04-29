@@ -1,6 +1,45 @@
 Changelog
 ---------
 
+0.1.5 (2026-04-29)
+~~~~~~~~~~~~~~~~~~
+
+Fixed
+^^^^^
+
+* Fixed :class:`~isaaclab_ov.renderers.OVRTXRenderer` not pushing its
+  scene-data requirements (Newton model + USD stage) onto the active
+  SDP at construction time. Mirrors the pattern used by
+  :class:`~isaaclab_newton.renderers.NewtonWarpRenderer`.
+
+
+0.1.4 (2026-04-29)
+~~~~~~~~~~~~~~~~~~
+
+Changed
+^^^^^^^
+
+* Changed :class:`~isaaclab_ov.renderers.OVRTXRenderer` to acquire the
+  :class:`~isaaclab.physics.GpuTransformBuffer` capability through
+  :meth:`~isaaclab.physics.BaseSceneDataProvider.get_capability` instead
+  of calling the now-deprecated :meth:`get_body_transforms` directly on
+  the provider. Declares ``required_capabilities = (GpuTransformBuffer,)``
+  for wire-up validation and removes the legacy Newton-state fallback
+  path along with the ``sync_newton_transforms_kernel`` import — both are
+  redundant once the capability is the mandatory baseline.
+
+
+0.1.3 (2026-04-22)
+~~~~~~~~~~~~~~~~~~
+
+Changed
+^^^^^^^
+
+* Changed :class:`~isaaclab_ov.renderers.OVRTXRenderer` to use the typed
+  Scene Data Provider API (:meth:`get_body_transforms`) for transform updates,
+  with automatic fallback to the legacy kernel path.
+
+
 0.1.2 (2026-03-23)
 ~~~~~~~~~~~~~~~~~~
 

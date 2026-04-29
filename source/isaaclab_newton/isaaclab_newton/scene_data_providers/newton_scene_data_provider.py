@@ -12,13 +12,89 @@ import re
 from collections import deque
 from typing import Any
 
+import warp as wp
+
 from pxr import UsdGeom
 
 from isaaclab.physics.base_scene_data_provider import BaseSceneDataProvider
+from isaaclab.physics.capabilities import GpuTransformBuffer, UsdFabric
+from isaaclab.physics.scene_data_buffers import TransformBufferPool
+from isaaclab.physics.scene_data_types import (
+    MatrixLayout,
+    QuaternionConvention,
+    TransformArrayData,
+    TransformData,
+    TransformFormat,
+)
+
+from isaaclab_newton.physics.capabilities import NewtonState
 
 logger = logging.getLogger(__name__)
 
 _ENV_ID_RE = re.compile(r"/World/envs/env_(\d+)")
+
+
+class _NewtonGpuTransformBufferCap:
+    """Adapter exposing :class:`GpuTransformBuffer` for the Newton provider."""
+
+    def __init__(self, provider: NewtonSceneDataProvider) -> None:
+        self._provider = provider
+
+    def get_body_transforms(
+        self,
+        target_format: TransformFormat,
+        *,
+        env_ids: list[int] | None = None,
+        quat_convention: QuaternionConvention = QuaternionConvention.XYZW,
+        matrix_layout: MatrixLayout = MatrixLayout.ROW_MAJOR,
+        double_precision: bool = False,
+        stream: wp.Stream | None = None,
+        allow_passthrough: bool = True,
+        index_map: wp.array | None = None,
+    ) -> TransformData | None:
+        return self._provider.get_body_transforms(
+            target_format,
+            env_ids=env_ids,
+            quat_convention=quat_convention,
+            matrix_layout=matrix_layout,
+            double_precision=double_precision,
+            stream=stream,
+            allow_passthrough=allow_passthrough,
+            index_map=index_map,
+        )
+
+    def get_source_format(self) -> TransformFormat | None:
+        return self._provider.get_source_format()
+
+
+class _NewtonUsdFabricCap:
+    """Adapter exposing :class:`UsdFabric` for the Newton provider.
+
+    Newton does not write USD natively; ``ensure_current`` runs the
+    sync-to-USD bridge owned by :class:`NewtonManager`.
+    """
+
+    def __init__(self, provider: NewtonSceneDataProvider) -> None:
+        self._provider = provider
+
+    def ensure_current(self, stream: wp.Stream | None = None) -> None:
+        # Sync handled inside NewtonSceneDataProvider.update() when
+        # _needs_usd_sync is True; this is the explicit consumer-facing
+        # entry point.
+        self._provider._sync_transforms_to_usd_if_needed()
+
+
+class _NewtonStateCap:
+    """Adapter exposing :class:`NewtonState` for the Newton provider."""
+
+    def __init__(self, provider: NewtonSceneDataProvider) -> None:
+        self._provider = provider
+
+    def get_state(self) -> Any:
+        return self._provider.get_newton_state()
+
+    def get_model(self) -> Any:
+        return self._provider.get_newton_model()
 
 
 class NewtonSceneDataProvider(BaseSceneDataProvider):
@@ -37,6 +113,7 @@ class NewtonSceneDataProvider(BaseSceneDataProvider):
             stage: USD stage handle.
             simulation_context: Active simulation context.
         """
+        super().__init__()
         self._simulation_context = simulation_context
         self._stage = stage
         self._metadata = {"physics_backend": "newton"}
@@ -46,6 +123,16 @@ class NewtonSceneDataProvider(BaseSceneDataProvider):
         # Determine if usd stage sync is required for selected renderers and visualizers
         requirements = self._simulation_context.get_scene_data_requirements()
         self._needs_usd_sync = bool(requirements.requires_usd_stage)
+
+        # Typed transform API state
+        self._transform_buffer_pool = TransformBufferPool()
+        self._generation: int = 0
+
+        # Capability registration (ADR-0002).
+        self._register_capability(GpuTransformBuffer, _NewtonGpuTransformBufferCap(self))
+        self._register_capability(NewtonState, _NewtonStateCap(self))
+        if self._needs_usd_sync:
+            self._register_capability(UsdFabric, _NewtonUsdFabricCap(self))
 
     def _warn_once(self, key: str, message: str, *args) -> None:
         """Emit a warning once per unique key.
@@ -104,6 +191,15 @@ class NewtonSceneDataProvider(BaseSceneDataProvider):
         :meth:`~isaaclab_newton.physics.NewtonManager.sync_transforms_to_usd` when a Kit
         (or other USD-based) visualizer is in use. When both sim and rendering backend
         are Newton (or Rerun), the sync is skipped to avoid unnecessary slowdown.
+        """
+        self._validate_consumers_if_needed()
+        self._generation += 1
+        self._sync_transforms_to_usd_if_needed()
+
+    def _sync_transforms_to_usd_if_needed(self) -> None:
+        """Run the USD-Fabric sync when a USD-reading consumer is registered.
+
+        Idempotent and safe to call multiple times per frame.
         """
         if not self._needs_usd_sync:
             return
@@ -304,3 +400,82 @@ class NewtonSceneDataProvider(BaseSceneDataProvider):
             orientations.append(per_world_ori)
 
         return {"order": shared_paths, "positions": positions, "orientations": orientations, "num_envs": num_envs}
+
+    # ---- Typed transform API -----------------------------------------------------------------
+
+    def get_source_format(self) -> TransformFormat:
+        """Return Newton's native transform format.
+
+        Returns:
+            :attr:`TransformFormat.TRANSFORM` — Newton stores body poses as
+            packed ``wp.transformf`` arrays in ``state.body_q``.
+        """
+        return TransformFormat.TRANSFORM
+
+    def get_body_transforms(
+        self,
+        target_format: TransformFormat,
+        *,
+        env_ids: list[int] | None = None,
+        quat_convention: QuaternionConvention = QuaternionConvention.XYZW,
+        matrix_layout: MatrixLayout = MatrixLayout.ROW_MAJOR,
+        double_precision: bool = False,
+        stream: wp.Stream | None = None,
+        allow_passthrough: bool = True,
+        index_map: wp.array | None = None,
+    ) -> TransformData | None:
+        """Return body transforms in the requested format.
+
+        When *target_format* is :attr:`TransformFormat.TRANSFORM` and
+        *allow_passthrough* is ``True``, this returns Newton's own
+        ``state.body_q`` array directly — zero copies, zero kernel launches.
+
+        Args:
+            target_format: Desired output transform representation.
+            env_ids: Optional environment subset (currently unused).
+            quat_convention: Quaternion component ordering for VEC3_QUAT output.
+            matrix_layout: Matrix memory layout for MAT44 / VEC3_MAT33 output.
+            double_precision: Use 64-bit floats for MAT44 output.
+            stream: CUDA stream for deferred kernel execution.
+            allow_passthrough: If ``True`` and formats match, return source
+                data directly without copying.
+            index_map: Optional index remapping for subset scatter writes.
+
+        Returns:
+            Typed transform data, or ``None`` when state is unavailable.
+        """
+        try:
+            from isaaclab_newton.physics import NewtonManager
+
+            state = NewtonManager.get_state_0()
+            if state is None or state.body_q is None:
+                return None
+
+            body_q = state.body_q
+            device = body_q.device.alias if hasattr(body_q.device, "alias") else str(body_q.device)
+            count = body_q.shape[0]
+
+            source = TransformArrayData(
+                count=count,
+                device=device,
+                transforms=body_q,
+            )
+
+            return self._transform_buffer_pool.get_or_convert(
+                source,
+                target_format,
+                generation=self._generation,
+                quat_convention=quat_convention,
+                matrix_layout=matrix_layout,
+                double_precision=double_precision,
+                stream=stream,
+                allow_passthrough=allow_passthrough,
+                index_map=index_map,
+            )
+        except Exception as exc:
+            self._warn_once(
+                "get-body-transforms-failed",
+                "[NewtonSceneDataProvider] get_body_transforms() failed: %s",
+                exc,
+            )
+            return None

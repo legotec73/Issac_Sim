@@ -1,6 +1,67 @@
 Changelog
 ---------
 
+0.5.31 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Fixed
+^^^^^
+
+* Fixed :class:`~isaaclab_physx.renderers.IsaacRtxRenderer` not pushing
+  its scene-data requirements onto the active SDP at construction time.
+  :class:`~isaaclab.scene.InteractiveScene` aggregates renderer
+  requirements before ``_setup_scene`` populates env sensors, so the
+  renderer's ``requires_usd_stage=True`` requirement was never visible
+  to the SDP. This left the Newton SDP without :class:`UsdFabric`
+  registered when running Newton physics + IsaacRTX rendering, which
+  broke wire-up validation in the visualizer integration tests.
+  Mirrors the pattern used by
+  :class:`~isaaclab_newton.renderers.NewtonWarpRenderer`.
+
+
+0.5.30 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Changed
+^^^^^^^
+
+* Changed :class:`~isaaclab_physx.renderers.IsaacRtxRenderer` to declare
+  ``required_capabilities = (UsdFabric,)`` and call
+  :meth:`UsdFabric.ensure_current` from :meth:`update_transforms`. The
+  call is a no-op fast path on PhysX (which writes USD Fabric natively
+  via the Tensor API) and runs the sync-to-USD bridge on Newton. The
+  contract is now explicit instead of implicit.
+
+
+0.5.29 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Registered :class:`~isaaclab.physics.GpuTransformBuffer`,
+  :class:`~isaaclab.physics.UsdFabric`, and
+  :class:`~isaaclab_newton.physics.NewtonState` capabilities on
+  :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`.
+  PhysX writes USD Fabric natively, so :meth:`UsdFabric.ensure_current`
+  is a no-op fast path. The :class:`NewtonState` capability is registered
+  only when at least one consumer requires Newton state, mirroring the
+  existing ``_needs_newton_sync`` behaviour. See
+  :doc:`/source/refs/adr/0002-capability-based-provider-extensibility`.
+
+
+0.5.28 (2026-04-27)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :meth:`get_body_transforms` and :meth:`get_source_format` to
+  :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`,
+  implementing the typed transform API with zero-copy
+  :class:`~isaaclab.physics.Vec3QuatTransforms` wrapping PhysX tensor views.
+
+
 0.5.27 (2026-04-27)
 ~~~~~~~~~~~~~~~~~~~
 

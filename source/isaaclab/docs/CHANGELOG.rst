@@ -1,6 +1,92 @@
 Changelog
 ---------
 
+4.6.25 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Fixed
+^^^^^
+
+* Fixed :meth:`~isaaclab.sim.SimulationContext.initialize_visualizers`
+  overwriting scene-data requirements with visualizer-only requirements,
+  discarding sensor-renderer requirements (e.g. ``requires_usd_stage``)
+  set earlier by :class:`~isaaclab.scene.InteractiveScene`. The two are
+  now merged via :func:`aggregate_requirements`, so the Scene Data
+  Provider sees the full picture at construction time. This was a
+  pre-existing bug; it surfaced once the capability framework
+  (ADR-0002) added explicit cap requirements on consumers like
+  :class:`~isaaclab_physx.renderers.IsaacRtxRenderer`.
+
+
+4.6.24 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Removed
+^^^^^^^
+
+* Removed :meth:`get_body_transforms` and :meth:`get_source_format` from
+  :class:`~isaaclab.physics.BaseSceneDataProvider`. Both were unreleased
+  on this branch and the typed transform API now lives on the
+  :class:`~isaaclab.physics.GpuTransformBuffer` capability protocol.
+  Migration: ``provider.get_capability(GpuTransformBuffer).get_body_transforms(...)``.
+* Removed :meth:`get_newton_model`, :meth:`get_newton_state`,
+  :meth:`get_transforms`, :meth:`get_velocities`, and :meth:`get_contacts`
+  from :class:`~isaaclab.physics.BaseSceneDataProvider`. Newton-specific
+  state access lives on the :class:`~isaaclab_newton.physics.NewtonState`
+  capability protocol; the per-frame transform/velocity/contact data
+  was never wired up across providers and consumers and is removed
+  pending future capability designs.
+
+
+4.6.23 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :mod:`isaaclab.physics.capabilities` capability protocols for
+  Scene Data Provider extensibility:
+  :class:`~isaaclab.physics.GpuTransformBuffer` and
+  :class:`~isaaclab.physics.UsdFabric`. Customers may define their own
+  protocols in their own packages following the same pattern.
+* Added :meth:`~isaaclab.physics.BaseSceneDataProvider.get_capability`,
+  :meth:`~isaaclab.physics.BaseSceneDataProvider.list_capabilities`, and
+  :meth:`~isaaclab.physics.BaseSceneDataProvider.get_first_capability`
+  for runtime capability discovery.
+* Added :meth:`~isaaclab.physics.BaseSceneDataProvider.register_consumer`
+  and :meth:`~isaaclab.physics.BaseSceneDataProvider.validate_consumer_capabilities`
+  with :class:`~isaaclab.physics.CapabilityRequirementError` for wire-up
+  validation of consumer requirements.
+* Added ``required_capabilities`` and ``required_one_of`` ClassVars to
+  :class:`~isaaclab.renderers.BaseRenderer` and
+  :class:`~isaaclab.visualizers.BaseVisualizer` for declarative consumer
+  capability requirements. See
+  :doc:`/source/refs/adr/0002-capability-based-provider-extensibility`.
+
+
+4.6.22 (2026-04-27)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added typed transform format negotiation system for the Scene Data Provider:
+  :class:`~isaaclab.physics.TransformFormat`, :class:`~isaaclab.physics.TransformData`,
+  :class:`~isaaclab.physics.Vec3QuatTransforms`, :class:`~isaaclab.physics.Vec3Mat33Transforms`,
+  :class:`~isaaclab.physics.TransformArrayData`, :class:`~isaaclab.physics.Mat44Transforms`,
+  :class:`~isaaclab.physics.QuaternionConvention`, :class:`~isaaclab.physics.MatrixLayout`.
+* Added :class:`~isaaclab.physics.ConversionDispatcher` with centralized GPU-only
+  Warp kernels for all transform format conversions, replacing per-consumer
+  conversion code.
+* Added :class:`~isaaclab.physics.TransformBufferPool` with generation-based
+  caching, zero-copy passthrough, and cross-frame buffer reuse.
+* Added :meth:`~isaaclab.physics.BaseSceneDataProvider.get_body_transforms` and
+  :meth:`~isaaclab.physics.BaseSceneDataProvider.get_source_format` to
+  :class:`~isaaclab.physics.BaseSceneDataProvider` for typed transform access.
+* Added ``preferred_transform_formats`` to
+  :class:`~isaaclab.physics.scene_data_requirements.SceneDataRequirement`.
+
+
 4.6.21 (2026-04-27)
 ~~~~~~~~~~~~~~~~~~~
 

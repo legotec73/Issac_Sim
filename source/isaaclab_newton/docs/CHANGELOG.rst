@@ -1,6 +1,63 @@
 Changelog
 ---------
 
+0.5.29 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Changed
+^^^^^^^
+
+* Changed :class:`~isaaclab_newton.renderers.NewtonWarpRenderer` to acquire
+  the :class:`~isaaclab_newton.physics.NewtonState` capability via
+  :meth:`~isaaclab.physics.BaseSceneDataProvider.get_capability`. Declares
+  ``required_capabilities = (NewtonState,)``.
+* Changed :class:`~isaaclab_newton.video_recording.NewtonGlPerspectiveVideo`
+  to use the ``NewtonState`` capability instead of the legacy
+  :meth:`get_newton_model` and :meth:`get_newton_state` methods on the
+  provider.
+
+
+0.5.28 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Registered :class:`~isaaclab.physics.GpuTransformBuffer`,
+  :class:`~isaaclab_newton.physics.NewtonState`, and conditionally
+  :class:`~isaaclab.physics.UsdFabric` capabilities on
+  :class:`~isaaclab_newton.scene_data_providers.NewtonSceneDataProvider`.
+  Newton's :class:`UsdFabric` capability runs the manager's
+  ``sync_transforms_to_usd`` bridge on demand. Factored the previously
+  inline sync into :meth:`_sync_transforms_to_usd_if_needed` so it can be
+  invoked from the capability handle.
+
+
+0.5.27 (2026-04-29)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :class:`~isaaclab_newton.physics.NewtonState` capability protocol
+  for direct read-only access to the active Newton ``Model`` and ``State``
+  objects. Used by Newton-flavoured renderers and visualizers via the SDP
+  capability registry. See
+  :doc:`/source/refs/adr/0002-capability-based-provider-extensibility`.
+
+
+0.5.26 (2026-04-27)
+~~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :meth:`get_body_transforms` and :meth:`get_source_format` to
+  :class:`~isaaclab_newton.scene_data_providers.NewtonSceneDataProvider`,
+  implementing the typed transform API with zero-copy
+  :class:`~isaaclab.physics.TransformArrayData` wrapping Newton ``state.body_q``.
+
+
 0.5.25 (2026-04-28)
 ~~~~~~~~~~~~~~~~~~~
 

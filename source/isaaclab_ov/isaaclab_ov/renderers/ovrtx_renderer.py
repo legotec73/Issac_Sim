@@ -45,6 +45,9 @@ from packaging.version import Version
 # In later versions, we can read transforms from GPU.
 _OVRTX_READ_GPU_TRANSFORMS = Version(ovrtx.__version__) > Version("0.2.0")
 
+from isaaclab_newton.physics.capabilities import NewtonState
+
+from isaaclab.physics import GpuTransformBuffer
 from isaaclab.renderers.base_renderer import BaseRenderer
 from isaaclab.utils.math import convert_camera_frame_orientation_convention
 
@@ -55,7 +58,6 @@ from .ovrtx_renderer_kernels import (
     extract_all_depth_tiles_kernel,
     extract_all_rgba_tiles_kernel,
     generate_random_colors_from_ids_kernel,
-    sync_newton_transforms_kernel,
 )
 from .ovrtx_usd import (
     create_cloning_attributes,
@@ -118,7 +120,15 @@ class OVRTXRenderer(BaseRenderer):
 
     cfg: OVRTXRendererCfg
 
+    required_capabilities = (GpuTransformBuffer, NewtonState)
+
     def __init__(self, cfg: OVRTXRendererCfg):
+        from isaaclab.physics.scene_data_requirements import (
+            aggregate_requirements,
+            requirement_for_renderer_type,
+        )
+        from isaaclab.sim import SimulationContext
+
         self.cfg = cfg
         self._usd_handles = []
         self._render_product_paths = []
@@ -130,6 +140,19 @@ class OVRTXRenderer(BaseRenderer):
         self._exported_usd_path: str | None = None
         self._camera_rel_path: str | None = None
         self._output_semantic_color_buffer: wp.array | None = None
+        self._gpu_transform_buffer: GpuTransformBuffer | None = None
+
+        # Mirror the NewtonWarpRenderer pattern: push this renderer's scene-data
+        # requirements (Newton model + USD stage) onto the active SDP at
+        # construction time, since :meth:`InteractiveScene._sensor_renderer_types`
+        # runs before sensors are populated and would otherwise miss them.
+        sim = SimulationContext.instance()
+        if sim is not None:
+            current_req = sim.get_scene_data_requirements()
+            renderer_req = requirement_for_renderer_type("ovrtx")
+            merged = aggregate_requirements([current_req, renderer_req])
+            if merged != current_req:
+                sim.update_scene_data_requirements(merged)
 
     def prepare_stage(self, stage: Any, num_envs: int) -> None:
         """Export the USD stage for OVRTX before create_render_data.
@@ -281,7 +304,11 @@ class OVRTXRenderer(BaseRenderer):
             from isaaclab.sim import SimulationContext
 
             provider = SimulationContext.instance().initialize_scene_data_provider()
-            newton_model = provider.get_newton_model()
+            newton_state_cap = provider.get_capability(NewtonState)
+            if newton_state_cap is None:
+                logger.info("NewtonState capability not registered, skipping object bindings")
+                return
+            newton_model = newton_state_cap.get_model()
             if newton_model is None:
                 logger.info("Newton model not available, skipping object bindings")
                 return
@@ -344,29 +371,41 @@ class OVRTXRenderer(BaseRenderer):
         pass
 
     def update_transforms(self) -> None:
-        """Sync physics objects to OVRTX."""
+        """Sync physics objects to OVRTX via the GpuTransformBuffer capability.
+
+        Requests transforms as column-major ``mat44d`` matrices, matching
+        OVRTX's native format. The :class:`GpuTransformBuffer` capability is
+        the mandatory baseline (ADR-0002), so the cap is guaranteed to be
+        available once wire-up validation has run.
+        """
         if self._object_binding is None or self._object_newton_indices is None:
             return
 
         try:
+            from isaaclab.physics.scene_data_types import MatrixLayout, TransformFormat
             from isaaclab.sim import SimulationContext
 
-            provider = SimulationContext.instance().initialize_scene_data_provider()
-            newton_state = provider.get_newton_state()
-            if newton_state is None:
-                return
-            body_q = getattr(newton_state, "body_q", None)
-            if body_q is None:
+            if self._gpu_transform_buffer is None:
+                provider = SimulationContext.instance().initialize_scene_data_provider()
+                self.register_with_scene_data_provider(provider)
+                self._gpu_transform_buffer = provider.get_capability(GpuTransformBuffer)
+                if self._gpu_transform_buffer is None:
+                    return
+
+            transforms = self._gpu_transform_buffer.get_body_transforms(
+                TransformFormat.MAT44,
+                matrix_layout=MatrixLayout.COLUMN_MAJOR,
+                double_precision=True,
+                allow_passthrough=False,
+                index_map=self._object_newton_indices,
+            )
+
+            if transforms is None:
                 return
 
             with self._object_binding.map(device=Device.CUDA, device_id=0) as attr_mapping:
-                ovrtx_transforms = wp.from_dlpack(attr_mapping.tensor, dtype=wp.mat44d)
-                wp.launch(
-                    kernel=sync_newton_transforms_kernel,
-                    dim=len(self._object_newton_indices),
-                    inputs=[ovrtx_transforms, self._object_newton_indices, body_q],
-                    device=DEVICE,
-                )
+                ovrtx_buf = wp.from_dlpack(attr_mapping.tensor, dtype=wp.mat44d)
+                wp.copy(ovrtx_buf, transforms.matrices)
         except Exception as e:
             logger.warning("Failed to update object transforms: %s", e)
 

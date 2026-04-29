@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 import torch
 import warp as wp
 
-from pxr import Sdf
+from pxr import Sdf, Usd, UsdGeom
 
 import isaaclab.sim as sim_utils
 from isaaclab import cloner
@@ -357,6 +357,44 @@ class InteractiveScene:
         requirements = aggregate_requirements((current_req, discovered_req))
         if requirements != current_req:
             self.sim.update_scene_data_requirements(requirements)
+
+        self.author_scene_partitions()
+
+    def author_scene_partitions(self) -> None:
+        """Author per-env ``omni:scenePartition`` USD attributes for RTX cull-by-env rendering.
+
+        For each env root in :attr:`env_prim_paths`, writes the inheriting primvar
+        ``primvars:omni:scenePartition`` on the root (token = the env path's leaf name,
+        e.g. ``env_3``) and the matching non-primvar ``omni:scenePartition`` token on every
+        :class:`UsdGeom.Camera` descendant. RTX (and OvRTX) honor primvar inheritance, so the
+        env-root primvar propagates to all descendant geometry; renderers that don't recognize
+        the primvar simply ignore it.
+
+        Called automatically at the end of :meth:`clone_environments`. Subclasses or callers
+        that drive cloning manually (e.g. Direct envs that override ``_setup_scene``) get the
+        partitioning for free since they go through :meth:`clone_environments`. Must run after
+        the per-env USD prims are cloned and before the physics backend takes its tensor view
+        of the stage in ``sim.reset`` — authoring USD attributes after the view exists
+        invalidates it.
+        """
+        root_layer = self.stage.GetRootLayer()
+        token_type = Sdf.ValueTypeNames.Token
+        variability = Sdf.VariabilityVarying
+        with Sdf.ChangeBlock():
+            for env_path in self.env_prim_paths:
+                env_prim = self.stage.GetPrimAtPath(env_path)
+                if not env_prim.IsValid():
+                    continue
+                token = env_path.rsplit("/", 1)[-1]
+                for prim in Usd.PrimRange(env_prim):
+                    if prim == env_prim:
+                        attr_path = prim.GetPath().AppendProperty("primvars:omni:scenePartition")
+                    elif prim.IsA(UsdGeom.Camera):
+                        attr_path = prim.GetPath().AppendProperty("omni:scenePartition")
+                    else:
+                        continue
+                    Sdf.JustCreatePrimAttributeInLayer(root_layer, attr_path, token_type, variability, False)
+                    root_layer.GetAttributeAtPath(attr_path).default = token
 
     def _sensor_renderer_types(self) -> list[str]:
         """Return renderer type names used by scene sensors (skipping any without a renderer cfg)."""

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from .async_retarget_loop import AsyncRetargetLoop, EmaTimingEstimatorCfg, TimingEstimatorCfg
 from .command_handler import CommandHandler
 from .control_events import ControlEvents
 from .isaac_teleop_cfg import IsaacTeleopCfg
@@ -131,6 +132,19 @@ class IsaacTeleopDevice:
         self._prev_right_a_pressed = False
         self._prev_control_is_active: bool | None = None
 
+        # Async advance state: background retarget loop with paced
+        # scheduling that produces results consumed by advance().
+        self._async_enabled = True
+        self._async_blocking = True
+        self._async_timing_cfg: TimingEstimatorCfg = EmaTimingEstimatorCfg()
+        self._retarget_loop: AsyncRetargetLoop | None = None
+        self._cached_action: torch.Tensor | None = None
+
+        # Ensure the retarget loop is stopped before the lifecycle clears
+        # session/pipeline state (covers _on_pre_shutdown and other external
+        # shutdown paths that bypass __exit__).
+        self._session_lifecycle.add_on_stop_callback(self._stop_retarget_loop)
+
     def __del__(self):
         """Clean up resources when the object is destroyed."""
         if hasattr(self, "_command_handler"):
@@ -174,11 +188,14 @@ class IsaacTeleopDevice:
         Returns:
             Self for context manager protocol.
         """
+        self._saved_async_enabled = self._async_enabled
         self._session_lifecycle.start()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Exit the context manager and clean up the IsaacTeleop session."""
+        self._stop_retarget_loop()
+        self._async_enabled = self._saved_async_enabled
         self._anchor_manager.cleanup()
         self._session_lifecycle.stop(exc_type, exc_val, exc_tb)
         return False
@@ -213,6 +230,67 @@ class IsaacTeleopDevice:
         """
         self._command_handler.add_callback(key, func)
 
+    def set_async(
+        self,
+        enabled: bool = True,
+        blocking: bool = True,
+        *,
+        timing_cfg: TimingEstimatorCfg | None = None,
+    ) -> None:
+        """Enable or disable asynchronous advance mode.
+
+        When enabled, retargeting runs in a background thread that
+        combines a **consumption gate** with **paced scheduling**:
+
+        1. After producing a result the thread waits for
+           :meth:`advance` to consume it, guaranteeing a strict 1:1
+           ratio between retarget invocations and ``advance()`` calls.
+        2. Once the gate opens the thread sleeps until the predicted
+           optimal moment, then reads inputs and retargets, delivering
+           the freshest possible result just before the next
+           :meth:`advance`.
+
+        With ``blocking=True`` (default), :meth:`advance` waits for the
+        background thread to produce a fresh result before returning.
+
+        With ``blocking=False``, :meth:`advance` returns immediately
+        with whatever result is available (may be stale if the background
+        thread hasn't finished yet).
+
+        The first call after enabling always runs synchronously to seed
+        the pipeline.
+
+        Args:
+            enabled: Whether to enable async mode.
+            blocking: When ``True`` (default), :meth:`advance` blocks
+                until a fresh result is available.  When ``False``,
+                returns immediately (possibly stale).  Ignored when
+                *enabled* is ``False``.
+            timing_cfg: Configuration for the timing estimator used by the
+                background loop.  Defaults to :class:`EmaTimingEstimatorCfg`
+                when ``None``.  Pass a subclass to use a different
+                estimation strategy.
+        """
+        if timing_cfg is None:
+            timing_cfg = self._async_timing_cfg
+
+        needs_restart = (
+            enabled != self._async_enabled
+            or (enabled and blocking != self._async_blocking)
+            or (enabled and timing_cfg != self._async_timing_cfg)
+        )
+        if not needs_restart:
+            return
+        self._stop_retarget_loop()
+        self._async_enabled = enabled
+        self._async_blocking = blocking
+        self._async_timing_cfg = timing_cfg
+        self._cached_action = None
+        mode = "off"
+        if enabled:
+            mode = "blocking" if blocking else "non-blocking"
+        logger.info("IsaacTeleop async advance: %s", mode)
+
     def advance(self, target_T_world: np.ndarray | torch.Tensor | SupportsDLPack | None = None) -> torch.Tensor | None:
         """Process current device state and return control commands.
 
@@ -220,6 +298,13 @@ class IsaacTeleopDevice:
         handles were not available at ``__enter__`` time), this method will
         attempt to start it on each call.  Once the user clicks "Start AR" and
         the handles become available, the session is created transparently.
+
+        When async mode is enabled (see :meth:`set_async`), the retargeting
+        pipeline runs in a background thread with paced scheduling.  By
+        default the call blocks until a fresh result is ready (the block
+        is almost always instantaneous because the pacer finishes just in
+        time).  This lets retargeting overlap with ``env.step()`` while
+        guaranteeing exactly one retarget per ``advance()`` call.
 
         Args:
             target_T_world: Optional 4x4 transform matrix that rebases all
@@ -254,19 +339,110 @@ class IsaacTeleopDevice:
         if target_T_world is None and self._cfg.target_frame_prim_path is not None:
             target_T_world = self._get_target_frame_T_world()
 
-        # Step the session (handles lazy start and action extraction)
+        if self._async_enabled:
+            return self._advance_async(target_T_world)
+        return self._advance_sync(target_T_world)
+
+    def _advance_sync(self, target_T_world=None) -> torch.Tensor | None:
+        """Synchronous (original) advance path."""
         action = self._session_lifecycle.step(
             anchor_world_matrix_fn=self._anchor_manager.get_world_matrix,
             target_T_world=target_T_world,
         )
-
         if action is not None:
-            # Poll controller buttons (e.g. toggle anchor rotation on right 'A' press)
             self._poll_buttons()
 
         self._dispatch_control_callbacks()
 
         return action
+
+    def _advance_async(self, target_T_world=None) -> torch.Tensor | None:
+        """Async advance: read from the paced, consumption-gated loop.
+
+        All USD/Kit interactions (anchor matrix, target-frame transform,
+        button polling) run on the calling (main) thread.  Only the
+        retarget computation runs in the background.
+
+        First call runs synchronously to seed the cache and starts the
+        background loop only once the session is confirmed alive.
+        Subsequent calls push fresh inputs from the main thread and
+        consume the latest result, blocking for freshness when
+        ``self._async_blocking`` is set.
+
+        If the background thread died with an exception, it is re-raised
+        here on the main thread after cleaning up the loop.
+        """
+        if self._retarget_loop is None:
+            if not self._seed_async_loop(target_T_world):
+                return None
+        else:
+            action, fresh = self._consume_async_loop(target_T_world)
+            if action is not None:
+                self._cached_action = action
+            elif fresh:
+                # Background thread explicitly produced None (session down).
+                # Stop the loop so the next advance() re-enters the sync seed
+                # path, keeping session management on the main thread.
+                self._cached_action = None
+                self._stop_retarget_loop()
+
+        if self._cached_action is not None:
+            self._poll_buttons()
+
+        self._dispatch_control_callbacks()
+
+        return self._cached_action
+
+    def _seed_async_loop(self, target_T_world=None) -> bool:
+        """Run sync once to seed cache, then create/start background loop.
+
+        Returns:
+            ``True`` when the loop is running and cache is seeded; ``False``
+            when no synchronous action was produced yet.
+        """
+        action = self._session_lifecycle.step(
+            anchor_world_matrix_fn=self._anchor_manager.get_world_matrix,
+            target_T_world=target_T_world,
+        )
+        if action is None:
+            return False
+        self._cached_action = action
+        self._retarget_loop = AsyncRetargetLoop(
+            step_fn=lambda anchor_matrix, target_transform: self._session_lifecycle.step(
+                anchor_world_matrix_fn=lambda: anchor_matrix,
+                target_T_world=target_transform,
+            ),
+            timing_cfg=self._async_timing_cfg,
+        )
+        self._retarget_loop.update_inputs(
+            self._anchor_manager.get_world_matrix(),
+            target_T_world,
+        )
+        self._retarget_loop.start()
+        return True
+
+    def _consume_async_loop(self, target_T_world=None) -> tuple[torch.Tensor | None, bool]:
+        """Push main-thread inputs and consume latest result from loop."""
+        loop = self._retarget_loop
+        if loop is None:
+            raise RuntimeError("Async retarget loop is not initialized")
+        # Push current inputs from main thread so the background thread
+        # never touches USD/Kit APIs.
+        loop.update_inputs(
+            self._anchor_manager.get_world_matrix(),
+            target_T_world,
+        )
+        try:
+            return loop.consume(block=self._async_blocking)
+        except Exception:
+            self._stop_retarget_loop()
+            raise
+
+    def _stop_retarget_loop(self) -> None:
+        """Stop and discard the background retarget loop (idempotent)."""
+        if self._retarget_loop is not None:
+            self._retarget_loop.stop()
+            self._retarget_loop = None
 
     # ------------------------------------------------------------------
     # Control event -> callback bridge

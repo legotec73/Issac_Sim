@@ -1,6 +1,43 @@
 Changelog
 ---------
 
+0.3.9 (2026-04-28)
+~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+* Added :class:`~isaaclab_teleop.async_retarget_loop.AsyncRetargetLoop` for background-threaded
+  retargeting with consumption-gated, paced scheduling, so retarget work
+  overlaps with ``env.step()`` instead of blocking the render path.  The
+  consumption gate enforces a strict 1:1 retarget-to-advance ratio while a
+  pluggable :class:`~isaaclab_teleop.async_retarget_loop.TimingEstimator`
+  delays input reads until just before the predicted deadline for maximum
+  freshness.
+
+* Added :class:`~isaaclab_teleop.async_retarget_loop.TimingEstimator` ABC and
+  :class:`~isaaclab_teleop.async_retarget_loop.TimingEstimatorCfg` base config
+  for pluggable timing strategies.  The default
+  :class:`~isaaclab_teleop.async_retarget_loop.EmaTimingEstimator` uses
+  Exponential Moving Average to predict consume cadence and retarget cost.
+
+* Added :meth:`~isaaclab_teleop.IsaacTeleopDevice.set_async` to toggle between
+  synchronous and asynchronous retargeting at runtime.  Pass a custom
+  ``timing_cfg`` to use a different estimation strategy.  Async mode is enabled
+  by default.
+
+Changed
+^^^^^^^
+
+* Changed :class:`~isaaclab_teleop.IsaacTeleopDevice` to run retargeting
+  asynchronously by default.  Call ``device.set_async(False)`` to revert to
+  synchronous behavior.
+
+* Changed :class:`~isaaclab_teleop.session_lifecycle.TeleopSessionLifecycle` to
+  support :meth:`~isaaclab_teleop.session_lifecycle.TeleopSessionLifecycle.add_on_stop_callback`
+  for registering cleanup callbacks invoked when the session stops.
+
+
 0.3.8 (2026-04-24)
 ~~~~~~~~~~~~~~~~~~
 

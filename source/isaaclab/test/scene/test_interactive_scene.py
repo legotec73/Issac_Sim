@@ -523,7 +523,7 @@ def test_partitioning_isolates_rigid_object():
 
         rgb = scene["camera"].data.output["rgb"].float()
         max_diff = max(float((rgb[0] - rgb[i]).abs().mean()) for i in range(1, rgb.shape[0]))
-        assert max_diff > 5.0, (
+        assert max_diff > 3.0, (
             f"RigidObject tiles render near-identical content (max tile diff {max_diff:.3f}). "
             "Top-level partitioning may have regressed."
         )

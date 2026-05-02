@@ -16,9 +16,10 @@ __all__ = [
     "add_launcher_args",
     "launch_simulation",
     "compute_kit_requirements",
+    "validate_runtime_compatibility",
 ]
 
 from .hydra import PresetCfg, preset, hydra_task_config, resolve_task_config, resolve_presets
 from .importer import import_packages
 from .parse_cfg import get_checkpoint_path, load_cfg_from_registry, parse_env_cfg
-from .sim_launcher import add_launcher_args, launch_simulation, compute_kit_requirements
+from .sim_launcher import add_launcher_args, compute_kit_requirements, launch_simulation, validate_runtime_compatibility

@@ -20,6 +20,31 @@ from isaaclab.sensors.camera.camera_cfg import CameraCfg
 logger = logging.getLogger(__name__)
 
 
+def add_video_args(parser: argparse.ArgumentParser) -> None:
+    """Add ``--video`` (mode: perspective/tiled), ``--video_length``, and ``--video_interval`` to *parser*."""
+    parser.add_argument(
+        "--video",
+        nargs="?",
+        const="perspective",
+        default=None,
+        choices=["perspective", "tiled"],
+        help=(
+            "Record video. Optionally specify mode: '--video' for perspective (default)"
+            " or '--video=tiled' for tiled camera grid."
+        ),
+    )
+    parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video (in steps).")
+    parser.add_argument(
+        "--video_interval", type=int, default=2000, help="Interval between video recordings (in steps)."
+    )
+
+
+def apply_video_cfg(args_cli: argparse.Namespace, env_cfg) -> None:
+    """Forward ``--video`` mode to ``env_cfg.video_recorder.video_mode`` when both are set."""
+    if args_cli.video and getattr(env_cfg, "video_recorder", None) is not None:
+        env_cfg.video_recorder.video_mode = args_cli.video
+
+
 def add_launcher_args(parser: argparse.ArgumentParser) -> None:
     """Add simulation-launcher CLI arguments (``--headless``, ``--device``, etc.) to *parser*.
 

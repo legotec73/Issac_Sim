@@ -5,16 +5,36 @@
 
 """Configuration for :class:`~isaaclab.envs.utils.video_recorder.VideoRecorder`.
 
-Captures a single wide-angle perspective view of the scene. Newton backends use the
-Newton GL viewer; Kit backends use the ``/OmniverseKit_Persp`` camera via
-``omni.replicator.core``.
+Supports ``video_mode="perspective"`` (Kit or Newton GL) and ``video_mode="tiled"`` (Camera grid).
 """
 
 from __future__ import annotations
 
+import copy
+from dataclasses import field
+from typing import Literal
+
+import isaaclab.sim as sim_utils
+from isaaclab.sensors.camera import TiledCameraCfg
 from isaaclab.utils import configclass
 
 from .video_recorder import VideoRecorder
+
+DEFAULT_TILED_RECORDING_CAMERA_CFG = TiledCameraCfg(
+    prim_path="/World/envs/env_0/VideoCamera",
+    update_period=0.0,
+    height=480,
+    width=640,
+    data_types=["rgb"],
+    spawn=sim_utils.PinholeCameraCfg(
+        focal_length=24.0,
+        focus_distance=400.0,
+        horizontal_aperture=20.955,
+        clipping_range=(0.1, 1.0e5),
+    ),
+    offset=TiledCameraCfg.OffsetCfg(pos=(-7.0, 0.0, 3.0), rot=(0.0, 0.1045, 0.0, 0.9945), convention="world"),
+)
+"""Pinhole camera at ``(-7, 0, 3)`` m, ~12° downward; spawned only when no scene TiledCamera exists."""
 
 
 @configclass
@@ -28,6 +48,18 @@ class VideoRecorderCfg:
     """Gym render mode forwarded from the environment constructor (``"rgb_array"`` when ``--video`` is active).
 
     Set automatically by the environment base classes; do not set manually.
+    """
+
+    video_mode: Literal["perspective", "tiled"] = "perspective"
+    """``"perspective"`` or ``"tiled"``. Set via CLI: ``--video=perspective`` / ``--video=tiled``."""
+
+    video_num_tiles: int = -1
+    """Max environments per tiled frame (``-1`` = all). CLI: ``env.video_recorder.video_num_tiles=9``."""
+
+    fallback_camera_cfg: object | None = field(
+        default_factory=lambda: copy.deepcopy(DEFAULT_TILED_RECORDING_CAMERA_CFG)
+    )
+    """Auto-spawned tiled camera when no suitable scene Camera exists. ``None`` disables; ignored in perspective mode.
     """
 
     camera_position: tuple[float, float, float] = (7.5, 7.5, 7.5)

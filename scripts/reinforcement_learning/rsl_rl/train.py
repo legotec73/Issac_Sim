@@ -67,6 +67,19 @@ parser.add_argument(
     "--ray-proc-id", "-rid", type=int, default=None, help="Automatically configured by Ray integration, otherwise None."
 )
 parser.add_argument("--external_callback", default=None, help="Fully qualified path to an externally defined callback.")
+parser.add_argument(
+    "--frontend",
+    type=str,
+    default="torch",
+    choices=["torch", "warp"],
+    help=(
+        "Runtime backend for the env. 'torch' uses isaaclab.envs.* (PhysX or Newton via"
+        " factory dispatch); 'warp' routes through the WarpFrontend, which adapts a"
+        " manager-based cfg onto ManagerBasedRLEnvWarp or dispatches a direct task to its"
+        " registered warp env class. See isaaclab_experimental.envs.frontend for the"
+        " pluggable rule pipeline."
+    ),
+)
 cli_args.add_rsl_rl_args(parser)
 add_launcher_args(parser)
 args_cli, remaining_args = parser.parse_known_args()
@@ -86,6 +99,33 @@ if args_cli.external_callback:
 # The remaining arguments are the arguments that were not consumed by both this scripts
 # argparser and (optionally) the external callback function.
 remaining_args = list_intersection(remaining_args, remaining_args_env_registration)
+
+# Build the chosen frontend and let it pre-process Hydra args. Frontends
+# may inject preset selections (e.g. WarpFrontend appends ``presets=newton``
+# for stable manager-based tasks so PresetCfg wrappers resolve to the Newton
+# field before Hydra builds the cfg).
+#
+# The frontend package lives under ``isaaclab_experimental``, which is
+# optional. If it isn't installed, ``--frontend=torch`` (the default) still
+# needs to work — fall back to plain ``gym.make`` in that case. The warp
+# selection requires the experimental package, so import failure there is
+# fatal.
+_frontend = None
+try:
+    from isaaclab_experimental.envs.frontend import get_frontend  # noqa: E402
+
+    _frontend = get_frontend(args_cli.frontend)
+except ImportError as _frontend_import_err:
+    if args_cli.frontend != "torch":
+        raise SystemExit(
+            f"--frontend={args_cli.frontend} requires isaaclab_experimental to be installed,"
+            f" but the import failed: {_frontend_import_err}"
+        ) from _frontend_import_err
+    logger.info("isaaclab_experimental not available; --frontend=torch will dispatch via plain gym.make.")
+
+if _frontend is not None and args_cli.task is not None:
+    remaining_args = _frontend.preprocess_hydra_args(args_cli.task, remaining_args)
+
 sys.argv = [sys.argv[0]] + remaining_args
 
 # -- check RSL-RL version ----------------------------------------------------
@@ -170,8 +210,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         # set the log directory for the environment (works for all environment types)
         env_cfg.log_dir = log_dir
 
-        # create isaac environment
-        env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+        # create isaac environment via the chosen frontend's rule pipeline.
+        # The frontend may mutate env_cfg in place (preset resolution,
+        # SceneEntityCfg promotion, mdp twin swaps, ...) before constructing
+        # the env. ``env.unwrapped.frontend_report`` carries what changed
+        # and what was missing. When the experimental frontend package isn't
+        # available we already validated --frontend=torch above, so a plain
+        # gym.make is the documented fallback.
+        render_mode = "rgb_array" if args_cli.video else None
+        if _frontend is not None:
+            env = _frontend.build(env_cfg, task_id=args_cli.task, render_mode=render_mode)
+        else:
+            env = gym.make(args_cli.task, cfg=env_cfg, render_mode=render_mode)
 
         # convert to single-agent instance if required by the RL algorithm
         if isinstance(env.unwrapped.cfg, DirectMARLEnvCfg):

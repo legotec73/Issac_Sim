@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from pxr import UsdGeom
+from pxr import UsdGeom, UsdPhysics
 
 from isaaclab.physics.base_scene_data_provider import BaseSceneDataProvider
 
@@ -100,6 +100,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
         if self._needs_newton_sync:
             self._build_newton_model_from_clone_plans()
+            self._setup_scene_bindings()
 
     # ---- Environment discovery ------------------------------------------------------------
 
@@ -222,6 +223,13 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             # Reset pose buffers — rebuilt lazily on next read.
             self._pose_buf_num_bodies = 0
             self._positions_buf = self._orientations_buf = self._covered_buf = self._xform_mask_buf = None
+            # Reset binding state — rebuilt lazily on next setup call.
+            self._bindings.clear()
+            self._articulation_link_bindings.clear()
+            self._view_body_index_map.clear()
+            self._view_order_tensors.clear()
+            self._xform_views.clear()
+            self._xform_view_failures.clear()
             source = "built"
         except (ImportError, ModuleNotFoundError) as exc:
             logger.warning("[OvPhysxSceneDataProvider] isaaclab_newton not available: %s", exc)
@@ -249,6 +257,125 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         self._rigid_body_paths = []
         self._rigid_body_view_paths = []
         self._num_envs_at_last_newton_build = None
+
+    # ---- Binding setup (lazy — physx may not be ready at __init__) ------------------------
+
+    def _wildcard_env_paths(self, paths: list[str]) -> list[str]:
+        """Convert ``/World/envs/env_0`` paths to a wildcard form for binding patterns.
+
+        Newton models expose body paths anchored at ``env_0``. The ovphysx wheel accepts a
+        wildcard pattern that matches every env, so collapsing the per-env paths down to
+        one entry per template path lets a single binding cover all environments.
+
+        Args:
+            paths: Per-env (env_0) prim paths.
+
+        Returns:
+            Deduplicated wildcard-form paths, in input order.
+        """
+        wildcard = [p.replace("/World/envs/env_0", "/World/envs/env_*") for p in paths if "/World/envs/env_0" in p]
+        return list(dict.fromkeys(wildcard)) if wildcard else list(paths)
+
+    def _classify_paths_by_articulation_root(self, paths: list[str]) -> tuple[list[str], dict[str, list[str]]]:
+        """Partition Newton body paths into free-rigid and per-articulation-root buckets.
+
+        Args:
+            paths: Newton body paths from the prebuilt model (env_0 representatives).
+
+        Returns:
+            Tuple of (free-rigid-body paths, mapping of articulation root path to link paths).
+        """
+        if self._stage is None:
+            return list(paths), {}
+        free_rigid: list[str] = []
+        per_root: dict[str, list[str]] = {}
+        for path in paths:
+            prim = self._stage.GetPrimAtPath(path)
+            if not prim.IsValid():
+                continue
+            # Walk parents looking for an articulation root.
+            root_path: str | None = None
+            cursor = prim
+            while cursor and cursor.IsValid():
+                if cursor.HasAPI(UsdPhysics.ArticulationRootAPI):
+                    root_path = cursor.GetPath().pathString
+                    break
+                parent = cursor.GetParent() if hasattr(cursor, "GetParent") else None
+                cursor = parent
+            if root_path is not None:
+                per_root.setdefault(root_path, []).append(path)
+            elif prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                free_rigid.append(path)
+        return free_rigid, per_root
+
+    def _setup_scene_bindings(self) -> None:
+        """Create ovphysx ``TensorBinding``s covering every body the Newton model exposes.
+
+        - One ``TT.RIGID_BODY_POSE`` / ``TT.RIGID_BODY_VELOCITY`` binding for the free rigid bodies (wildcard pattern).
+        - One ``TT.ARTICULATION_LINK_POSE`` / ``TT.ARTICULATION_LINK_VELOCITY`` binding per articulation root.
+
+        No-op when the ovphysx ``PhysX`` instance is not yet available (warmup deferred).
+        """
+        from isaaclab_ovphysx import tensor_types as TT  # local: keep heavy ovphysx out of module load
+
+        if self._physx is None:
+            self._physx = self._simulation_manager.get_physx_instance()
+        if self._physx is None:
+            self._warn_once(
+                "physx-not-ready",
+                "[OvPhysxSceneDataProvider] ovphysx.PhysX instance not yet available; "
+                "deferring binding creation until first update().",
+                level=logging.DEBUG,
+            )
+            return
+
+        paths = self._rigid_body_view_paths or self._rigid_body_paths
+        if not paths:
+            return
+
+        free_rigid, per_root = self._classify_paths_by_articulation_root(paths)
+
+        if free_rigid:
+            rigid_pattern = ",".join(self._wildcard_env_paths(free_rigid))
+            try:
+                self._bindings[TT.RIGID_BODY_POSE] = self._physx.create_tensor_binding(
+                    pattern=rigid_pattern, tensor_type=TT.RIGID_BODY_POSE
+                )
+                self._bindings[TT.RIGID_BODY_VELOCITY] = self._physx.create_tensor_binding(
+                    pattern=rigid_pattern, tensor_type=TT.RIGID_BODY_VELOCITY
+                )
+            except Exception as exc:
+                self._warn_once(
+                    "rigid-binding-create-failed",
+                    "[OvPhysxSceneDataProvider] Failed to create RIGID_BODY_* bindings: %s",
+                    exc,
+                )
+
+        self._articulation_link_bindings = []
+        for root_path in per_root:
+            root_pattern = root_path.replace("/World/envs/env_0", "/World/envs/env_*")
+            try:
+                pose_binding = self._physx.create_tensor_binding(pattern=root_pattern, tensor_type=TT.LINK_POSE)
+                vel_binding = self._physx.create_tensor_binding(pattern=root_pattern, tensor_type=TT.LINK_VELOCITY)
+                self._articulation_link_bindings.append(
+                    {
+                        "root_path": root_path,
+                        "link_paths": per_root[root_path],
+                        "pose": pose_binding,
+                        "velocity": vel_binding,
+                    }
+                )
+            except Exception as exc:
+                self._warn_once(
+                    f"articulation-binding-create-failed-{root_path}",
+                    "[OvPhysxSceneDataProvider] Failed to create ARTICULATION_LINK_* bindings for %s: %s",
+                    root_path,
+                    exc,
+                )
+
+    def _get_binding(self, tensor_type: int):
+        """Return the cached scene-wide binding for ``tensor_type`` or ``None`` if unavailable."""
+        return self._bindings.get(tensor_type)
 
     # ---- Public provider API (skeleton — most methods filled in by later tasks) -----------
 

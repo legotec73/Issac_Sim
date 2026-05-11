@@ -98,6 +98,7 @@ def test_get_contacts_returns_none(stub_provider):
 import sys
 
 import torch
+from isaaclab_ovphysx import tensor_types as TT
 
 from isaaclab.cloner import ClonePlan
 
@@ -186,3 +187,64 @@ def test_build_returns_missing_when_no_clone_plans(stub_provider, newton_stub):
     assert stub_provider._newton_model is None
     assert stub_provider._newton_state is None
     assert stub_provider._last_newton_model_build_source == "missing"
+
+
+def test_setup_scene_bindings_partitions_rigid_vs_articulation(stub_provider, monkeypatch):
+    """``_setup_scene_bindings`` partitions Newton body paths into rigid-body vs articulation roots.
+
+    Rigid-body paths get a single ``TT.RIGID_BODY_POSE`` binding with a wildcard
+    pattern. Each distinct articulation root gets its own ``TT.ARTICULATION_LINK_POSE``
+    binding.
+    """
+    # Two free rigid bodies + one articulation (two links under one root).
+    stub_provider._rigid_body_paths = [
+        "/World/envs/env_0/Cube",
+        "/World/envs/env_0/Sphere",
+        "/World/envs/env_0/Robot/link_a",
+        "/World/envs/env_0/Robot/link_b",
+    ]
+
+    monkeypatch.setattr(
+        stub_provider,
+        "_classify_paths_by_articulation_root",
+        lambda paths: (
+            ["/World/envs/env_0/Cube", "/World/envs/env_0/Sphere"],
+            {"/World/envs/env_0/Robot": ["/World/envs/env_0/Robot/link_a", "/World/envs/env_0/Robot/link_b"]},
+        ),
+    )
+
+    created_bindings = []
+
+    class FakePhysX:
+        def create_tensor_binding(self, pattern, tensor_type):
+            b = SimpleNamespace(pattern=pattern, tensor_type=tensor_type, count=2, shape=(2, 7), prim_paths=[])
+            created_bindings.append(b)
+            return b
+
+    stub_provider._physx = FakePhysX()
+    stub_provider._setup_scene_bindings()
+
+    # Two rigid-body bindings (POSE + VELOCITY) + two articulation-link bindings (POSE + VELOCITY).
+    assert len(created_bindings) == 4
+    assert created_bindings[0].tensor_type == TT.RIGID_BODY_POSE
+    assert "env_*" in created_bindings[0].pattern
+    assert created_bindings[1].tensor_type == TT.RIGID_BODY_VELOCITY
+    assert created_bindings[2].tensor_type == TT.LINK_POSE
+    assert created_bindings[3].tensor_type == TT.LINK_VELOCITY
+
+
+def test_setup_scene_bindings_skips_when_physx_not_ready(stub_provider):
+    """``_setup_scene_bindings`` is a no-op when ``OvPhysxManager.get_physx_instance()`` is ``None``.
+
+    This case occurs when the provider is built before the first ``physics.reset()``
+    has warmed up the ovphysx runtime.
+    """
+    # Simulation manager whose get_physx_instance returns None.
+    stub_provider._physx = None
+    stub_provider._simulation_manager = SimpleNamespace(get_physx_instance=lambda: None)
+    stub_provider._rigid_body_paths = ["/World/envs/env_0/Cube"]
+
+    stub_provider._setup_scene_bindings()  # Must not raise.
+
+    assert TT.RIGID_BODY_POSE not in stub_provider._bindings
+    assert stub_provider._articulation_link_bindings == []

@@ -23,7 +23,7 @@ With the virtual environment activated, clone the repository and run the kit-les
    ./isaaclab.sh --install   # or ./isaaclab.sh -i
 
    # Kickoff training with MJWarp physics and Newton visualizer
-   ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
+    ./isaaclab.sh train --library rsl_rl \
    --task=Isaac-Cartpole-Direct-v0 \
    --num_envs=16 --max_iterations=10 \
    presets=newton_mjwarp --visualizer newton

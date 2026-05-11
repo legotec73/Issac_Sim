@@ -13,6 +13,7 @@
     MassPropertiesCfg
     JointDrivePropertiesCfg
     FixedTendonPropertiesCfg
+    DeformableBodyPropertiesBaseCfg
 
   .. rubric:: Functions
 
@@ -29,6 +30,8 @@
     modify_mass_properties
     modify_joint_drive_properties
     modify_fixed_tendon_properties
+    define_deformable_body_properties
+    modify_deformable_body_properties
 
 Articulation Root
 -----------------
@@ -92,11 +95,10 @@ Fixed Tendon
 Deformable Body
 ---------------
 
-.. note::
+.. autoclass:: DeformableBodyPropertiesBaseCfg
+    :members:
+    :show-inheritance:
+    :exclude-members: __init__
 
-   Deformable body schemas have moved to the PhysX backend extension. See
-   :class:`isaaclab_physx.sim.schemas.DeformableBodyPropertiesCfg`,
-   :func:`isaaclab_physx.sim.schemas.define_deformable_body_properties`, and
-   :func:`isaaclab_physx.sim.schemas.modify_deformable_body_properties`.
-
-   For migration details, see :ref:`migrating-deformables`.
+.. autofunction:: define_deformable_body_properties
+.. autofunction:: modify_deformable_body_properties

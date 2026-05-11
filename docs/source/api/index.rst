@@ -83,6 +83,7 @@ The following modules are available in the ``isaaclab_contrib`` extension:
    actuators
    assets
    controllers
+   deformable
    mdp
    rl
    sensors
@@ -130,8 +131,6 @@ The following modules are available in the ``isaaclab_physx`` extension:
    renderers
    scene_data_providers
    sensors
-   sim.schemas
-   sim.spawners
 
 .. toctree::
    :hidden:
@@ -171,6 +170,8 @@ The following modules are available in the ``isaaclab_newton`` extension:
    lab_newton/isaaclab_newton.renderers
    lab_newton/isaaclab_newton.scene_data_providers
    lab_newton/isaaclab_newton.sensors
+   lab_newton/isaaclab_newton.sim.schemas
+   lab_newton/isaaclab_newton.sim.spawners
 
 isaaclab_ov extension
 ---------------------

@@ -9,7 +9,12 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
+
+import torch
+
+from pxr import UsdGeom
 
 from isaaclab.physics.base_scene_data_provider import BaseSceneDataProvider
 
@@ -93,6 +98,9 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
                 "has a valid stage when using Newton/Rerun/Viser visualizers."
             )
 
+        if self._needs_newton_sync:
+            self._build_newton_model_from_clone_plans()
+
     # ---- Environment discovery ------------------------------------------------------------
 
     def get_num_envs(self) -> int:
@@ -132,6 +140,115 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             return
         self._warned_once.add(key)
         logger.log(level, message, *args)
+
+    # ---- Newton model build (parallels PhysxSceneDataProvider) ----------------------------
+
+    def _refresh_newton_model_if_needed(self) -> None:
+        """Reload Newton model/state when the discovered env count changes."""
+        num_envs = self.get_num_envs()
+        if num_envs <= 0:
+            return
+        needs_rebuild = self._newton_model is None or self._newton_state is None
+        needs_rebuild = needs_rebuild or (self._num_envs_at_last_newton_build != num_envs)
+        if needs_rebuild:
+            self._build_newton_model_from_clone_plans()
+
+    def _build_newton_model_from_clone_plans(self) -> None:
+        """Build the Newton model and state from the scene's per-group :class:`ClonePlan` map.
+
+        Mirrors :meth:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider._build_newton_model_from_clone_plans`
+        verbatim: derives ``(sources, destinations, mask)`` from the clone plans
+        :meth:`~isaaclab.scene.InteractiveScene.clone_environments` publishes on
+        :class:`~isaaclab.sim.SimulationContext`, recovers representative source paths from
+        ``dest_template.format(<first env using each prototype>)``, reads per-env world
+        positions from the env-level prims' ``xformOp:translate``, then calls
+        :func:`~isaaclab_newton.cloner.newton_replicate.newton_visualizer_prebuild`.
+        On success caches model/state and the rigid-body paths exposed by the model;
+        pre-condition violations are logged and Newton state cleared.
+        """
+        start_t = time.perf_counter()
+        source = "missing"
+        try:
+            plans = self._simulation_context.get_clone_plans()
+            if not plans:
+                raise RuntimeError("No clone plans on simulation context.")
+            from isaaclab_newton.cloner.newton_replicate import newton_visualizer_prebuild
+
+            plan_list = list(plans.values())
+            num_envs = plan_list[0].clone_mask.size(1)
+            if any(p.clone_mask.size(1) != num_envs for p in plan_list):
+                raise RuntimeError(f"Clone plans disagree on num_envs: {[p.clone_mask.size(1) for p in plan_list]}")
+            sources, destinations, mask_rows = [], [], []
+            for p in plan_list:
+                for i in range(p.clone_mask.size(0)):
+                    nz = p.clone_mask[i].nonzero(as_tuple=False)
+                    if nz.numel() == 0:
+                        continue
+                    sources.append(p.dest_template.format(int(nz[0].item())))
+                    destinations.append(p.dest_template)
+                    mask_rows.append(p.clone_mask[i : i + 1])
+            if not sources:
+                raise RuntimeError("All clone-plan prototype rows are empty.")
+            mask = torch.cat(mask_rows, dim=0)
+
+            env_path_template = plan_list[0].dest_template.split("{}")[0] + "{}"
+            positions = torch.zeros((num_envs, 3), dtype=torch.float32, device=self._device)
+            for i in range(num_envs):
+                prim = self._stage.GetPrimAtPath(env_path_template.format(i))
+                if prim.IsValid() and (v := prim.GetAttribute("xformOp:translate").Get()) is not None:
+                    positions[i] = torch.tensor([v[0], v[1], v[2]], device=self._device)
+
+            model, state = newton_visualizer_prebuild(
+                stage=self._stage,
+                sources=sources,
+                destinations=destinations,
+                env_ids=torch.arange(num_envs, dtype=torch.long, device=mask.device),
+                mapping=mask,
+                positions=positions,
+                device=self._device,
+                up_axis=UsdGeom.GetStageUpAxis(self._stage),
+            )
+            if model is None or state is None:
+                raise RuntimeError("newton_visualizer_prebuild returned None.")
+
+            self._newton_model, self._newton_state = model, state
+            # Newton renamed ``*_key`` → ``*_label`` mid-development; fall back so we work either way.
+            label_or_key = lambda kind: list(  # noqa: E731
+                getattr(model, f"{kind}_label", None) or getattr(model, f"{kind}_key", [])
+            )
+            self._rigid_body_paths = label_or_key("body")
+            self._rigid_body_view_paths = list(dict.fromkeys(self._rigid_body_paths + label_or_key("articulation")))
+            self._num_envs_at_last_newton_build = num_envs
+            # Reset pose buffers — rebuilt lazily on next read.
+            self._pose_buf_num_bodies = 0
+            self._positions_buf = self._orientations_buf = self._covered_buf = self._xform_mask_buf = None
+            source = "built"
+        except (ImportError, ModuleNotFoundError) as exc:
+            logger.warning("[OvPhysxSceneDataProvider] isaaclab_newton not available: %s", exc)
+            self._clear_newton_model_state()
+        except RuntimeError as exc:
+            logger.error("[OvPhysxSceneDataProvider] %s", exc)
+            self._clear_newton_model_state()
+        except Exception as exc:
+            source = "error"
+            logger.error("[OvPhysxSceneDataProvider] Failed to build Newton model from clone plans: %s", exc)
+            self._clear_newton_model_state()
+        finally:
+            self._last_newton_model_build_elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            self._last_newton_model_build_source = source
+            logger.debug(
+                "[OvPhysxSceneDataProvider] Newton model build source=%s elapsed_ms=%.2f",
+                source,
+                self._last_newton_model_build_elapsed_ms,
+            )
+
+    def _clear_newton_model_state(self) -> None:
+        """Clear cached Newton model, state, and rigid-body path lists."""
+        self._newton_model = None
+        self._newton_state = None
+        self._rigid_body_paths = []
+        self._rigid_body_view_paths = []
+        self._num_envs_at_last_newton_build = None
 
     # ---- Public provider API (skeleton — most methods filled in by later tasks) -----------
 

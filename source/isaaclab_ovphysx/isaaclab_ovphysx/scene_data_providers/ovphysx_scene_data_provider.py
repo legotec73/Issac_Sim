@@ -34,9 +34,9 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
     Supports:
 
-    * body poses via ovphysx ``TT.RIGID_BODY_POSE`` and ``TT.ARTICULATION_LINK_POSE`` bindings,
+    * body poses via ovphysx ``TT.RIGID_BODY_POSE`` and ``TT.LINK_POSE`` bindings,
       with :class:`~isaaclab.sim.views.FrameView` fallback for prims neither binding covers,
-    * body velocities via ``TT.RIGID_BODY_VELOCITY`` and ``TT.ARTICULATION_LINK_VELOCITY`` bindings,
+    * body velocities via ``TT.RIGID_BODY_VELOCITY`` and ``TT.LINK_VELOCITY`` bindings,
     * camera poses via USD stage walk (same as :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`),
     * USD stage handle,
     * Newton model/state (built locally from the scene's per-group :class:`~isaaclab.cloner.ClonePlan`
@@ -312,7 +312,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         """Create ovphysx ``TensorBinding``s covering every body the Newton model exposes.
 
         - One ``TT.RIGID_BODY_POSE`` / ``TT.RIGID_BODY_VELOCITY`` binding for the free rigid bodies (wildcard pattern).
-        - One ``TT.ARTICULATION_LINK_POSE`` / ``TT.ARTICULATION_LINK_VELOCITY`` binding per articulation root.
+        - One ``TT.LINK_POSE`` / ``TT.LINK_VELOCITY`` binding per articulation root.
 
         No-op when the ovphysx ``PhysX`` instance is not yet available (warmup deferred).
         """

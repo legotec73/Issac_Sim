@@ -730,7 +730,10 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
         Reads ``TT.RIGID_BODY_VELOCITY`` (when present) and each articulation's
         ``TT.LINK_VELOCITY`` (when present) and concatenates the rows in
-        Newton body order. Falls back to ``None`` if no source is available.
+        binding pattern-match order (rigid first, then per-articulation).
+        The output is NOT reordered into Newton body order — visualizers
+        that need that alignment should apply ``_view_order_tensors``
+        themselves. Falls back to ``None`` if no source is available.
 
         Returns:
             ``{"linear": Tensor[N, 3], "angular": Tensor[N, 3], "source": str}``,

@@ -201,6 +201,10 @@ class FabricFrameView(BaseFrameView):
         Components left as ``None`` are skipped via empty input arrays — the kernel reads them
         from the existing Fabric matrix. Always invokes :meth:`_prepare_for_reuse` exactly once
         per write, even when multiple components are updated together.
+
+        Side effect: sets ``self._fabric_usd_sync_done = True`` after the write, marking Fabric
+        as the authoritative source going forward.  This suppresses the lazy USD→Fabric sync
+        in subsequent getters (see :meth:`get_world_poses`, :meth:`get_scales`).
         """
         if not self._fabric_initialized:
             self._initialize_fabric()

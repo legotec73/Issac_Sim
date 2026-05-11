@@ -117,6 +117,7 @@ class _NewtonRayCasterMixin:
                         _newton_body_pattern(str(body.GetPath())), _xform_from_pose(pos, quat)
                     )
                 )
+        # Keep the first copy of each label; cloned envs can report the same prototype site more than once.
         return list(dict.fromkeys(labels))
 
     def _initialize_pose_tracking(self: Any) -> None:
@@ -170,20 +171,22 @@ class _NewtonRayCasterMixin:
                 mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
                 continue
 
-            count = site_indices.shape[0]
-            pos_buf = wp.zeros(count, dtype=wp.vec3f, device=self._device)
-            quat_buf = wp.zeros(count, dtype=wp.quatf, device=self._device)
-            pose_buf = wp.zeros(count, dtype=wp.transformf, device=self._device)
+            site_count = site_indices.shape[0]
+            pos_buf = wp.zeros(site_count, dtype=wp.vec3f, device=self._device)
+            quat_buf = wp.zeros(site_count, dtype=wp.quatf, device=self._device)
+            pose_buf = wp.zeros(site_count, dtype=wp.transformf, device=self._device)
             self._update_newton_site_transforms(site_indices, pose_buf, pos_buf, quat_buf)
             pos_w = wp.to_torch(pos_buf)
             quat_w = wp.to_torch(quat_buf)
-            if count != 1:
-                count = count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, count, 3)
-                quat_w = quat_w.view(self._num_envs, count, 4)
+            meshes_per_env = site_count
+            if site_count != 1:
+                # Newton sites arrive as a flat list across envs; the mesh table is indexed per env.
+                meshes_per_env = site_count // self._num_envs
+                pos_w = pos_w.view(self._num_envs, meshes_per_env, 3)
+                quat_w = quat_w.view(self._num_envs, meshes_per_env, 4)
 
-            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + count] = pos_w
-            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + count] = quat_w
+            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = pos_w
+            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = quat_w
             mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
 
     def _update_newton_site_transforms(
@@ -213,29 +216,12 @@ class _NewtonRayCasterMixin:
         site_indices: list[int] = []
         for env_idx in range(num_envs):
             for label in labels:
+                error_prefix = f"RayCaster target '{prim_expr}' site label '{label}'"
                 if label not in site_map:
-                    raise ValueError(
-                        f"RayCaster target '{prim_expr}' site label '{label}' was not found in "
-                        "NewtonManager._cl_site_index_map."
-                    )
+                    raise ValueError(f"{error_prefix} was not found in NewtonManager._cl_site_index_map.")
                 global_idx, per_world = site_map[label]
-                if per_world is None:
-                    if global_idx is None:
-                        raise ValueError(
-                            f"RayCaster target '{prim_expr}' site label '{label}' has no global Newton site index."
-                        )
-                    site_indices.append(global_idx)
-                else:
-                    if len(per_world) != num_envs:
-                        raise ValueError(
-                            f"RayCaster target '{prim_expr}' site label '{label}' has {len(per_world)} world entries, "
-                            f"expected {num_envs}."
-                        )
-                    if len(per_world[env_idx]) == 0:
-                        raise ValueError(
-                            f"RayCaster target '{prim_expr}' site label '{label}' matched no bodies in env {env_idx}."
-                        )
-                    site_indices.extend(per_world[env_idx])
+                env_site_indices = [global_idx] if per_world is None else per_world[env_idx]
+                site_indices.extend(env_site_indices)
         return site_indices
 
 

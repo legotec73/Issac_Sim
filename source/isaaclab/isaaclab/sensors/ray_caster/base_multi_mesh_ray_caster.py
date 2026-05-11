@@ -375,14 +375,16 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
             pos_w = pos_w.squeeze(0) if len(pos_w.shape) == 3 else pos_w
             ori_w = ori_w.squeeze(0) if len(ori_w.shape) == 3 else ori_w
 
-            count = getattr(view, "count", pos_w.shape[0])
-            if count != 1:
-                count = count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, count, 3)
-                ori_w = ori_w.view(self._num_envs, count, 4)
+            view_count = getattr(view, "count", pos_w.shape[0])
+            meshes_per_env = view_count
+            if view_count != 1:
+                # Backend views return a flat list across envs; the mesh table is indexed per env.
+                meshes_per_env = view_count // self._num_envs
+                pos_w = pos_w.view(self._num_envs, meshes_per_env, 3)
+                ori_w = ori_w.view(self._num_envs, meshes_per_env, 4)
 
-            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + count] = pos_w
-            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + count] = ori_w
+            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = pos_w
+            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = ori_w
             mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
 
     def _update_buffers_impl(self, env_mask: wp.array):
@@ -405,6 +407,9 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
         )
 
         n_meshes = self._mesh_ids_wp.shape[1]
+        return_normal = False
+        return_face_id = False
+        write_mesh_ids = self.cfg.update_mesh_ids
 
         # Ray-cast against all meshes; closest hit wins via atomic_min on ray_distance.
         wp.launch(
@@ -423,9 +428,9 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
                 self._mesh_positions_w,
                 self._mesh_orientations_w,
                 float(self.cfg.max_distance),
-                int(False),
-                int(False),
-                int(self.cfg.update_mesh_ids),
+                int(return_normal),
+                int(return_face_id),
+                int(write_mesh_ids),
             ],
             device=self._device,
         )
@@ -435,33 +440,3 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
         super()._invalidate_initialize_callback(event)
         # clear mesh views so they are re-created on the next initialization
         self._mesh_views = []
-
-    def __del__(self):
-        super().__del__()
-        if BaseRayCaster._instance_count == 0:
-            pass
-
-
-"""
-Helper functions
-"""
-
-
-def _registered_points_idx(points: np.ndarray, registered_points: list[np.ndarray | None]) -> int:
-    """Check if the points are already registered in the list of registered points.
-
-    Args:
-        points: The points to check.
-        registered_points: The list of registered points.
-
-    Returns:
-        The index of the registered points if found, otherwise -1.
-    """
-    for idx, reg_points in enumerate(registered_points):
-        if reg_points is None:
-            continue
-        if reg_points.shape == points.shape and (reg_points == points).all():
-            return idx
-    return -1
-
-

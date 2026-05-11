@@ -42,6 +42,9 @@ POSITION = [2.5, 2.5, 2.5]
 QUAT_ROS = [0.33985114, 0.82047325, -0.42470819, -0.17591989]
 QUAT_OPENGL = [0.17591988, 0.42470818, 0.82047324, 0.33985113]
 QUAT_WORLD = [-0.27984815, -0.1159169, 0.88047623, -0.3647052]
+MESH_ID_GROUND = 0
+MESH_ID_OBJECT = 1
+MESH_ID_ROBOT_MIN = 2
 
 
 @pytest.fixture(scope="function")
@@ -439,17 +442,8 @@ def test_output_equal_to_usdcamera(setup_simulation, data_types):
     del camera_usd, camera_warp
 
 
-@pytest.mark.isaacsim_ci
-def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
-    """Compare ray-caster and USD depth cameras in a heterogeneous cloned scene.
-
-    The scene contains 16 environments with alternating Spot / ANYmal-C robot
-    prototypes and alternating cube / sphere objects.  The ray-caster consumes
-    the same clone plan used to build the USD scene and should match the batched
-    USD camera's stable ``distance_to_image_plane`` pixels for every environment.
-    """
-    sim, dt, _ = setup_simulation
-    num_envs = 16
+def _create_heterogeneous_clone_scene(sim: sim_utils.SimulationContext, num_envs: int) -> torch.Tensor:
+    """Create alternating Spot/ANYmal and cube/sphere cloned environments."""
     stage = sim_utils.get_current_stage()
     env_fmt = "/World/envs/env_{}"
     env_ids = torch.arange(num_envs, dtype=torch.long, device=sim.device)
@@ -459,7 +453,6 @@ def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
     for env_id, origin in enumerate(env_origins.cpu().tolist()):
         sim_utils.create_prim(env_fmt.format(env_id), "Xform", translation=tuple(origin), stage=stage)
 
-    # Prototype rows: even environments use Spot + cube, odd environments use ANYmal-C + sphere.
     robot_mask = torch.zeros((2, num_envs), dtype=torch.bool, device=sim.device)
     robot_mask[0, 0::2] = True
     robot_mask[1, 1::2] = True
@@ -492,28 +485,44 @@ def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
         env_ids,
         mask=torch.cat([robot_mask, object_mask], dim=0),
     )
+
     env_root_poses = torch.zeros((num_envs, 7), dtype=torch.float32, device=sim.device)
     env_root_poses[:, :3] = env_origins
     env_root_poses[:, 6] = 1.0
     sim.set_clone_plan(
         ClonePlan(
-            sources=[
+            sources=(
                 env_fmt.format(0) + "/Robot",
                 env_fmt.format(1) + "/Robot",
                 env_fmt.format(0) + "/Object",
                 env_fmt.format(1) + "/Object",
-            ],
-            destinations=[
+            ),
+            destinations=(
                 env_fmt + "/Robot",
                 env_fmt + "/Robot",
                 env_fmt + "/Object",
                 env_fmt + "/Object",
-            ],
+            ),
             clone_mask=torch.cat([robot_mask, object_mask], dim=0),
             env_root_poses=env_root_poses,
         )
     )
     sim_utils.update_stage()
+    return env_origins
+
+
+@pytest.mark.isaacsim_ci
+def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
+    """Compare ray-caster and USD depth cameras in a heterogeneous cloned scene.
+
+    The scene contains 16 environments with alternating Spot / ANYmal-C robot
+    prototypes and alternating cube / sphere objects.  The ray-caster consumes
+    the same clone plan used to build the USD scene and should match the batched
+    USD camera's stable ``distance_to_image_plane`` pixels for every environment.
+    """
+    sim, dt, _ = setup_simulation
+    num_envs = 16
+    env_origins = _create_heterogeneous_clone_scene(sim, num_envs)
 
     height, width = 96, 128
     camera_pattern_cfg = patterns.PinholeCameraPatternCfg(
@@ -582,8 +591,8 @@ def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
     depth_diff = (ray_depth - usd_depth).abs()
     mesh_ids = getattr(camera_warp.data, "image_mesh_ids", None)
     assert mesh_ids is not None
-    assert torch.any(mesh_ids == 1), "Expected object pixels in the heterogeneous scene"
-    assert torch.any(mesh_ids > 1), "Expected robot pixels in the heterogeneous scene"
+    assert torch.any(mesh_ids == MESH_ID_OBJECT), "Expected object pixels in the heterogeneous scene"
+    assert torch.any(mesh_ids >= MESH_ID_ROBOT_MIN), "Expected robot pixels in the heterogeneous scene"
 
     # The RTX and ray-cast backends can disagree by a pixel along complex robot
     # silhouettes.  Compare the stable ground pixels after dilating object/robot
@@ -982,8 +991,8 @@ def test_image_mesh_ids_identifies_hit_mesh(setup_simulation):
     hit_mask = camera.data.output["distance_to_camera"][0, :, :, 0] < float("inf")
     assert hit_mask.any(), "Expected at least some rays to hit the ground plane"
 
-    # All hits against the single registered mesh must carry mesh_id=0 (first mesh index).
+    # All hits against the single registered mesh must carry the ground mesh id.
     hit_mesh_ids = mesh_ids[0, :, :, 0][hit_mask]
-    assert torch.all(hit_mesh_ids == 0), (
-        f"All hits against the single ground mesh must have mesh_id=0, got: {hit_mesh_ids.unique()}"
+    assert torch.all(hit_mesh_ids == MESH_ID_GROUND), (
+        f"All hits against the single ground mesh must have mesh_id={MESH_ID_GROUND}, got: {hit_mesh_ids.unique()}"
     )

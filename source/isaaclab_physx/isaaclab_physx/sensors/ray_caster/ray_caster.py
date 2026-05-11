@@ -35,6 +35,7 @@ def _body_expr_from_sensor_expr(sensor_expr: str, first_sensor_prim, first_body_
     body_path = first_body_prim.GetPath().pathString
     if sensor_path == body_path:
         return sensor_expr
+    # Example: ``.../Robot/base/sensor`` target -> ``.../Robot/base`` body view.
     suffix = sensor_path[len(body_path) :]
     if suffix and sensor_expr.endswith(suffix):
         return sensor_expr[: -len(suffix)]
@@ -65,23 +66,7 @@ class _PhysXRayCasterMixin:
         self._view = self
         body = _find_physics_ancestor(prims[0])
         if body is None:
-            # Non-physics sensor frames do not move through PhysX. Resolve their
-            # authored world poses once and keep the update path USD-free.
-            poses = []
-            for prim in prims:
-                pos, quat = sim_utils.resolve_prim_pose(prim)
-                poses.append((*pos, *quat))
-            self._static_view_transforms_torch = torch.tensor(
-                poses, dtype=torch.float32, device=self._device
-            ).contiguous()
-            self._static_view_transforms_wp = wp.from_torch(self._static_view_transforms_torch).view(wp.transformf)
-            self._physx_body_view = None
-            self._view_count = len(prims)
-            self._offset_pos_wp = wp.zeros(self._view_count, dtype=wp.vec3f, device=self._device)
-            identity_quat = torch.zeros(self._view_count, 4, device=self._device)
-            identity_quat[:, 3] = 1.0
-            self._offset_quat_contiguous = identity_quat.contiguous()
-            self._offset_quat_wp = wp.from_torch(self._offset_quat_contiguous, dtype=wp.quatf)
+            self._initialize_static_pose_tracking(prims)
             return
 
         requested_prim_path = getattr(self, "_requested_prim_path", self.cfg.prim_path)
@@ -112,6 +97,22 @@ class _PhysXRayCasterMixin:
         self._offset_quat_contiguous = torch.tensor(
             offset_quat[: self._view_count], dtype=torch.float32, device=self._device
         )
+        self._offset_quat_wp = wp.from_torch(self._offset_quat_contiguous, dtype=wp.quatf)
+
+    def _initialize_static_pose_tracking(self: Any, prims) -> None:
+        """Cache authored poses for non-physics sensor frames."""
+        poses = []
+        for prim in prims:
+            pos, quat = sim_utils.resolve_prim_pose(prim)
+            poses.append((*pos, *quat))
+        self._static_view_transforms_torch = torch.tensor(poses, dtype=torch.float32, device=self._device).contiguous()
+        self._static_view_transforms_wp = wp.from_torch(self._static_view_transforms_torch).view(wp.transformf)
+        self._physx_body_view = None
+        self._view_count = len(prims)
+        self._offset_pos_wp = wp.zeros(self._view_count, dtype=wp.vec3f, device=self._device)
+        identity_quat = torch.zeros(self._view_count, 4, device=self._device)
+        identity_quat[:, 3] = 1.0
+        self._offset_quat_contiguous = identity_quat.contiguous()
         self._offset_quat_wp = wp.from_torch(self._offset_quat_contiguous, dtype=wp.quatf)
 
     def _get_view_transforms_wp(self: Any) -> wp.array:
@@ -166,14 +167,16 @@ class _PhysXRayCasterMixin:
             pos_w = transforms_t[:, 0:3]
             ori_w = transforms_t[:, 3:7]
 
-            count = view.count
-            if count != 1:
-                count = count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, count, 3)
-                ori_w = ori_w.view(self._num_envs, count, 4)
+            view_count = view.count
+            meshes_per_env = view_count
+            if view_count != 1:
+                # PhysX views return a flat list across envs; the mesh table is indexed per env.
+                meshes_per_env = view_count // self._num_envs
+                pos_w = pos_w.view(self._num_envs, meshes_per_env, 3)
+                ori_w = ori_w.view(self._num_envs, meshes_per_env, 4)
 
-            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + count] = pos_w
-            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + count] = ori_w
+            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = pos_w
+            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = ori_w
             mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
 
 

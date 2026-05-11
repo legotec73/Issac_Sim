@@ -32,7 +32,6 @@ from .kernels import (
 if TYPE_CHECKING:
     from .ray_caster_camera_cfg import RayCasterCameraCfg
 
-# import logger
 logger = logging.getLogger(__name__)
 
 
@@ -106,10 +105,6 @@ class BaseRayCasterCamera(BaseRayCaster):
             f"\timage shape          : {self.image_shape}"
         )
 
-    """
-    Properties
-    """
-
     @property
     def data(self) -> CameraData:
         # update sensors if needed
@@ -126,10 +121,6 @@ class BaseRayCasterCamera(BaseRayCaster):
     def frame(self) -> torch.tensor:
         """Frame number when the measurement took place."""
         return self._frame
-
-    """
-    Operations.
-    """
 
     def set_intrinsic_matrices(
         self, matrices: torch.Tensor, focal_length: float = 1.0, env_ids: Sequence[int] | None = None
@@ -260,10 +251,6 @@ class BaseRayCasterCamera(BaseRayCaster):
             math_utils.create_rotation_matrix_from_view(eyes, targets, up_axis=up_axis, device=self._device)
         )
         self.set_world_poses(eyes, orientations, env_ids, convention="opengl")
-
-    """
-    Implementation.
-    """
 
     def _initialize_rays_impl(self):
         # Create all indices buffer
@@ -462,7 +449,7 @@ class BaseRayCasterCamera(BaseRayCaster):
             self._data.output["normals"][env_ids] = self._ray_normal_w_torch[env_ids].view(-1, *self.image_shape, 3)
 
     def _debug_vis_callback(self, event):
-        # in case it crashes be safe
+        # Debug visualization can be toggled before ray buffers are initialized.
         if not hasattr(self, "ray_hits_w"):
             return
         # filter out missed rays (inf values) before visualizing
@@ -473,10 +460,6 @@ class BaseRayCasterCamera(BaseRayCaster):
         if viz_points.shape[0] == 0:
             return
         self.ray_visualizer.visualize(viz_points)
-
-    """
-    Private Helpers
-    """
 
     def _apply_depth_clipping(self, env_mask: wp.array, depth: wp.array) -> None:
         """Apply depth clipping in-place on a warp float32 buffer.
@@ -489,27 +472,23 @@ class BaseRayCasterCamera(BaseRayCaster):
             env_mask: Boolean mask selecting which environments to update. Shape is (num_envs,).
             depth: Warp 2-D float32 buffer to clip in-place. Shape is (num_envs, num_rays).
         """
+        if self.cfg.depth_clipping_behavior == "none":
+            return
         if self.cfg.depth_clipping_behavior == "max":
-            wp.launch(
-                apply_depth_clipping_masked_kernel,
-                dim=(self._num_envs, self.num_rays),
-                inputs=[env_mask, float(self.cfg.max_distance), float(self.cfg.max_distance), depth],
-                device=self._device,
-            )
+            fill_value = self.cfg.max_distance
         elif self.cfg.depth_clipping_behavior == "zero":
-            wp.launch(
-                apply_depth_clipping_masked_kernel,
-                dim=(self._num_envs, self.num_rays),
-                inputs=[env_mask, float(self.cfg.max_distance), float(0.0), depth],
-                device=self._device,
-            )
-        elif self.cfg.depth_clipping_behavior == "none":
-            pass  # no clipping: inf values remain as-is
+            fill_value = 0.0
         else:
             raise ValueError(
                 f"Unknown depth_clipping_behavior: {self.cfg.depth_clipping_behavior!r}."
                 " Valid values are 'max', 'zero', and 'none'."
             )
+        wp.launch(
+            apply_depth_clipping_masked_kernel,
+            dim=(self._num_envs, self.num_rays),
+            inputs=[env_mask, float(self.cfg.max_distance), float(fill_value), depth],
+            device=self._device,
+        )
 
     def _check_supported_data_types(self, cfg: RayCasterCameraCfg):
         """Checks if the data types are supported by the ray-caster camera."""

@@ -46,6 +46,7 @@ from isaaclab.terrains.utils import create_prim_from_mesh
 
 _GROUND_PATH = "/World/Ground"
 _DT = 0.01
+_DUMMY_MESH_POSITION_NORM = 1.0e8
 
 
 # ---------------------------------------------------------------------------
@@ -383,17 +384,14 @@ def test_multi_mesh_consumes_clone_plan_without_usd_object_clones(sim_ground):
     env2_object = stage.GetPrimAtPath("/World/envs/env_2/Object")
     assert env2_object is None or not env2_object.IsValid()
 
-    # This PR intentionally keeps the rectangular dynamic-mesh kernel. Heterogeneous
-    # ClonePlan rows are represented by padding shorter environments with a dummy
-    # mesh pose far outside the ray-cast range; a follow-up PR can replace this
-    # with a new kernel.
+    # Shorter ClonePlan rows are padded with a dummy mesh pose far outside the ray-cast range.
     mesh_positions = sensor._mesh_positions_w_torch.cpu()
     assert sensor._mesh_ids_wp.shape == (num_envs, 2)
     assert mesh_positions.shape == (num_envs, 2, 3)
-    assert torch.linalg.norm(mesh_positions[0, 1]) > 1.0e8
-    assert torch.linalg.norm(mesh_positions[1, 0]) < 1.0e8
-    assert torch.linalg.norm(mesh_positions[1, 1]) < 1.0e8
-    assert torch.linalg.norm(mesh_positions[2, 1]) > 1.0e8
+    assert torch.linalg.norm(mesh_positions[0, 1]) > _DUMMY_MESH_POSITION_NORM
+    assert torch.linalg.norm(mesh_positions[1, 0]) < _DUMMY_MESH_POSITION_NORM
+    assert torch.linalg.norm(mesh_positions[1, 1]) < _DUMMY_MESH_POSITION_NORM
+    assert torch.linalg.norm(mesh_positions[2, 1]) > _DUMMY_MESH_POSITION_NORM
 
     hits = sensor.data.ray_hits_w.torch
     assert torch.isfinite(hits[0]).any(), "env_0 should hit the single-part prototype"

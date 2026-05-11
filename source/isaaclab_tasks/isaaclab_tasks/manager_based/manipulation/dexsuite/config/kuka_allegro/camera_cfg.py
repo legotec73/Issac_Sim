@@ -95,7 +95,7 @@ WRIST_RAYCASTER_CAMERA_CFG = MultiMeshRayCasterCameraCfg(
     max_distance=2.5,
     data_types=["distance_to_image_plane"],
     pattern_cfg=MISSING,
-    debug_vis=True,
+    debug_vis=False,
 )
 
 

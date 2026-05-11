@@ -75,11 +75,8 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
             f"\timage shape          : {self.image_shape}"
         )
 
-    """
-    Implementation.
-    """
-
     def _initialize_warp_meshes(self):
+        # The camera MRO would pick the single-mesh camera path; use the multi-mesh setup.
         BaseMultiMeshRayCaster._initialize_warp_meshes(self)
 
     def _create_buffers(self):

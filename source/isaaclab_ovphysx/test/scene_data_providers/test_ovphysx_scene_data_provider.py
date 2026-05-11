@@ -248,3 +248,44 @@ def test_setup_scene_bindings_skips_when_physx_not_ready(stub_provider):
 
     assert TT.RIGID_BODY_POSE not in stub_provider._bindings
     assert stub_provider._articulation_link_bindings == []
+
+
+def test_read_poses_merges_rigid_and_articulation_bindings(stub_provider, monkeypatch):
+    """Pose merge reads from rigid + articulation bindings and writes into pre-allocated buffers.
+
+    Bodies neither binding covers fall through to ``_apply_xform_poses`` (stubbed
+    to a no-op here — its own coverage lands separately).
+    """
+    import torch as _t
+
+    stub_provider._rigid_body_paths = [
+        "/World/envs/env_0/Cube",
+        "/World/envs/env_0/Robot/link_a",
+    ]
+    stub_provider._newton_state = SimpleNamespace(body_q=_t.zeros((2, 7)))
+    stub_provider._needs_newton_sync = True
+
+    def fake_rigid(positions, orientations, covered):
+        positions[0] = _t.tensor([1.0, 2.0, 3.0])
+        orientations[0] = _t.tensor([0.0, 0.0, 0.0, 1.0])
+        covered[0] = True
+        return 1
+
+    def fake_articulation(positions, orientations, covered):
+        positions[1] = _t.tensor([4.0, 5.0, 6.0])
+        orientations[1] = _t.tensor([0.0, 0.0, 0.0, 1.0])
+        covered[1] = True
+        return 1
+
+    monkeypatch.setattr(stub_provider, "_apply_rigid_binding", fake_rigid)
+    monkeypatch.setattr(stub_provider, "_apply_articulation_bindings", fake_articulation)
+    monkeypatch.setattr(stub_provider, "_apply_xform_poses", lambda *a, **k: 0)
+
+    result = stub_provider._read_poses_from_best_source()
+
+    assert result is not None
+    positions, orientations, source, xform_mask = result
+    assert positions.shape == (2, 3)
+    assert positions[0].tolist() == [1.0, 2.0, 3.0]
+    assert positions[1].tolist() == [4.0, 5.0, 6.0]
+    assert source == "merged"

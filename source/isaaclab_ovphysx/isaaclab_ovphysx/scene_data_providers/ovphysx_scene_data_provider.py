@@ -13,12 +13,24 @@ import time
 from typing import Any
 
 import torch
+import warp as wp
 
 from pxr import UsdGeom, UsdPhysics
 
 from isaaclab.physics.base_scene_data_provider import BaseSceneDataProvider
 
 logger = logging.getLogger(__name__)
+
+
+@wp.kernel(enable_backward=False)
+def _set_body_q_kernel(
+    positions: wp.array(dtype=wp.vec3),
+    orientations: wp.array(dtype=wp.quatf),
+    body_q: wp.array(dtype=wp.transformf),
+):
+    """Write pose arrays into Newton ``body_q`` in one-to-one index order."""
+    i = wp.tid()
+    body_q[i] = wp.transformf(positions[i], orientations[i])
 
 
 class OvPhysxSceneDataProvider(BaseSceneDataProvider):
@@ -377,14 +389,235 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         """Return the cached scene-wide binding for ``tensor_type`` or ``None`` if unavailable."""
         return self._bindings.get(tensor_type)
 
+    # ---- Pose read pipeline --------------------------------------------------------------
+
+    def _apply_rigid_binding(self, positions, orientations, covered) -> int:
+        """Read free-rigid-body poses from ``TT.RIGID_BODY_POSE`` into the merge buffers.
+
+        Args:
+            positions: ``(num_bodies, 3)`` torch buffer to fill.
+            orientations: ``(num_bodies, 4)`` torch buffer to fill (xyzw).
+            covered: ``(num_bodies,)`` bool mask marking filled rows.
+
+        Returns:
+            Number of rows filled.
+        """
+        from isaaclab_ovphysx import tensor_types as TT
+
+        binding = self._bindings.get(TT.RIGID_BODY_POSE)
+        if binding is None:
+            return 0
+        order_t = self._view_order_tensors.get("rigid_body_view")
+        if order_t is None:
+            return 0
+        try:
+            pose = wp.to_torch(binding.read())  # [N, 7]
+        except Exception as exc:
+            self._warn_once(
+                "rigid-binding-read-failed",
+                "[OvPhysxSceneDataProvider] RIGID_BODY_POSE read failed: %s",
+                exc,
+            )
+            return 0
+        pos = pose[:, :3].to(device=self._device, dtype=torch.float32)
+        quat = pose[:, 3:7].to(device=self._device, dtype=torch.float32)
+        uncovered = ~covered
+        if not uncovered.any():
+            return 0
+        newton_idx = uncovered.nonzero(as_tuple=True)[0]
+        view_idx = order_t[newton_idx]
+        mask = view_idx >= 0
+        if not mask.any():
+            return 0
+        sel_newton = newton_idx[mask]
+        sel_view = view_idx[mask]
+        positions[sel_newton] = pos[sel_view]
+        orientations[sel_newton] = quat[sel_view]
+        covered[sel_newton] = True
+        return int(sel_newton.numel())
+
+    def _apply_articulation_bindings(self, positions, orientations, covered) -> int:
+        """Read per-articulation link poses from ``TT.LINK_POSE`` bindings.
+
+        Args:
+            positions: ``(num_bodies, 3)`` torch buffer to fill.
+            orientations: ``(num_bodies, 4)`` torch buffer to fill (xyzw).
+            covered: ``(num_bodies,)`` bool mask marking filled rows.
+
+        Returns:
+            Number of rows filled across all articulations.
+        """
+        total = 0
+        for entry in self._articulation_link_bindings:
+            try:
+                pose = wp.to_torch(entry["pose"].read())  # [N, L, 7]
+            except Exception as exc:
+                self._warn_once(
+                    f"articulation-binding-read-failed-{entry['root_path']}",
+                    "[OvPhysxSceneDataProvider] LINK_POSE read failed for %s: %s",
+                    entry["root_path"],
+                    exc,
+                )
+                continue
+            flat = pose.reshape(-1, 7).to(device=self._device, dtype=torch.float32)
+            order_t = self._view_order_tensors.get(f"articulation_view::{entry['root_path']}")
+            if order_t is None:
+                continue
+            uncovered = ~covered
+            if not uncovered.any():
+                continue
+            newton_idx = uncovered.nonzero(as_tuple=True)[0]
+            view_idx = order_t[newton_idx]
+            # Some entries in order_t are ``-1`` for body rows not owned by this binding.
+            mask = view_idx >= 0
+            if not mask.any():
+                continue
+            sel_newton = newton_idx[mask]
+            sel_view = view_idx[mask]
+            positions[sel_newton] = flat[sel_view, :3]
+            orientations[sel_newton] = flat[sel_view, 3:7]
+            covered[sel_newton] = True
+            total += int(sel_newton.numel())
+        return total
+
+    def _apply_xform_poses(self, positions, orientations, covered, xform_mask) -> int:
+        """Fill remaining body poses using :class:`~isaaclab.sim.views.FrameView` (USD).
+
+        Mirrors :meth:`isaaclab_physx.scene_data_providers.PhysxSceneDataProvider._apply_xform_poses`
+        exactly — kept inline rather than imported to keep the OVPhysX module free of
+        ``isaaclab_physx`` imports.
+
+        Args:
+            positions: ``(num_bodies, 3)`` torch buffer to fill.
+            orientations: ``(num_bodies, 4)`` torch buffer to fill (xyzw).
+            covered: ``(num_bodies,)`` bool mask marking filled rows.
+            xform_mask: ``(num_bodies,)`` bool mask marking rows filled via FrameView.
+
+        Returns:
+            Number of rows filled.
+        """
+        from isaaclab.sim.views import FrameView
+
+        uncovered = torch.where(~covered)[0].cpu().tolist()
+        if not uncovered:
+            return 0
+        count = 0
+        for idx in uncovered:
+            path = self._rigid_body_paths[idx]
+            try:
+                if path not in self._xform_views:
+                    self._xform_views[path] = FrameView(
+                        path, device=self._device, stage=self._stage, validate_xform_ops=False
+                    )
+                pos_w, quat_w = self._xform_views[path].get_world_poses()
+                if pos_w is not None and quat_w is not None:
+                    positions[idx] = pos_w.torch.to(device=self._device, dtype=torch.float32).squeeze()
+                    orientations[idx] = quat_w.torch.to(device=self._device, dtype=torch.float32).squeeze()
+                    covered[idx] = True
+                    xform_mask[idx] = True
+                    count += 1
+            except Exception:
+                self._xform_view_failures.add(path)
+                continue
+        if self._xform_view_failures:
+            self._warn_once(
+                "xform-fallback-failures",
+                "[OvPhysxSceneDataProvider] XformPrimView reads failed for %d body paths.",
+                len(self._xform_view_failures),
+                level=logging.DEBUG,
+            )
+        return count
+
+    def _read_poses_from_best_source(self):
+        """Merge pose data from rigid + articulation bindings and FrameView fallback.
+
+        Returns:
+            ``(positions, orientations, source, xform_mask)`` on success, ``None`` otherwise.
+        """
+        if self._newton_state is None or not self._rigid_body_paths:
+            return None
+        num_bodies = len(self._rigid_body_paths)
+        if num_bodies != self._newton_state.body_q.shape[0]:
+            self._warn_once(
+                "body-count-mismatch",
+                "[OvPhysxSceneDataProvider] Body count mismatch: paths=%d, state=%d",
+                num_bodies,
+                int(self._newton_state.body_q.shape[0]),
+            )
+            return None
+
+        if num_bodies != self._pose_buf_num_bodies or self._positions_buf is None:
+            self._pose_buf_num_bodies = num_bodies
+            self._positions_buf = torch.zeros((num_bodies, 3), dtype=torch.float32, device=self._device)
+            self._orientations_buf = torch.zeros((num_bodies, 4), dtype=torch.float32, device=self._device)
+            self._covered_buf = torch.zeros(num_bodies, dtype=torch.bool, device=self._device)
+            self._xform_mask_buf = torch.zeros(num_bodies, dtype=torch.bool, device=self._device)
+        else:
+            self._covered_buf.zero_()
+            self._xform_mask_buf.zero_()
+
+        positions = self._positions_buf
+        orientations = self._orientations_buf
+        covered = self._covered_buf
+        xform_mask = self._xform_mask_buf
+
+        rigid_count = self._apply_rigid_binding(positions, orientations, covered)
+        articulation_count = self._apply_articulation_bindings(positions, orientations, covered)
+        xform_count = self._apply_xform_poses(positions, orientations, covered, xform_mask)
+
+        if not covered.all():
+            self._warn_once(
+                "pose-read-incomplete",
+                "[OvPhysxSceneDataProvider] Failed to read %d/%d body poses.",
+                int((~covered).sum().item()),
+                num_bodies,
+            )
+            return None
+
+        active = sum([rigid_count > 0, articulation_count > 0, xform_count > 0])
+        source = (
+            "merged"
+            if active > 1
+            else ("rigid_body" if rigid_count else ("articulation_links" if articulation_count else "xform_view"))
+        )
+        return positions, orientations, source, xform_mask
+
     # ---- Public provider API (skeleton — most methods filled in by later tasks) -----------
 
     def update(self) -> None:
-        """Sync OVPhysX transforms into the full Newton state (one kernel launch).
+        """Sync OVPhysX body transforms into the full Newton state.
 
-        Skeleton no-op; the binding-driven sync lands in a later task.
+        Reads body poses from the rigid + articulation bindings (with FrameView
+        fallback) and writes them into ``newton_state.body_q`` via a single
+        Warp kernel launch.
         """
-        return
+        if not self._needs_newton_sync or self._newton_state is None:
+            return
+        try:
+            self._refresh_newton_model_if_needed()
+            # Bindings may be deferred if the ovphysx runtime was not ready at __init__.
+            if not self._bindings and not self._articulation_link_bindings:
+                self._setup_scene_bindings()
+            result = self._read_poses_from_best_source()
+            if result is None:
+                return
+            positions, orientations, _, _ = result
+            positions_wp = wp.from_torch(positions.reshape(-1, 3), dtype=wp.vec3)
+            orientations_wp = wp.from_torch(orientations.reshape(-1, 4), dtype=wp.quatf)
+            if positions_wp.shape[0] != self._newton_state.body_q.shape[0]:
+                return
+            wp.launch(
+                _set_body_q_kernel,
+                dim=positions_wp.shape[0],
+                inputs=[positions_wp, orientations_wp, self._newton_state.body_q],
+                device=self._device,
+            )
+        except Exception as exc:
+            self._warn_once(
+                "newton-sync-update-failed",
+                "[OvPhysxSceneDataProvider] Failed to sync transforms to Newton state: %s",
+                exc,
+            )
 
     def get_newton_model(self) -> Any | None:
         """Return the Newton model when ``requires_newton_model`` is set.

@@ -20,13 +20,21 @@ if TYPE_CHECKING:
 class SceneDataProvider(FactoryBase, BaseSceneDataProvider):
     """Factory for creating scene data provider instances."""
 
-    _backend_class_names = {"physx": "PhysxSceneDataProvider", "newton": "NewtonSceneDataProvider"}
+    _backend_class_names = {
+        "physx": "PhysxSceneDataProvider",
+        "newton": "NewtonSceneDataProvider",
+        "ovphysx": "OvPhysxSceneDataProvider",
+    }
 
     @classmethod
     def _get_backend(cls, stage, simulation_context: SimulationContext, *args, **kwargs) -> str:
         manager_name = simulation_context.physics_manager.__name__.lower()
         if "newton" in manager_name:
             return "newton"
+        if "ovphysx" in manager_name:
+            # Must precede the ``physx`` check below — ``"physx" in "ovphysxmanager"``
+            # would otherwise route ovphysx to the physx backend.
+            return "ovphysx"
         if "physx" in manager_name:
             return "physx"
         raise ValueError(f"Unknown physics manager: {manager_name}")

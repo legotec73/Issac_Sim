@@ -356,6 +356,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
                 self._bindings[TT.RIGID_BODY_VELOCITY] = self._physx.create_tensor_binding(
                     pattern=rigid_pattern, tensor_type=TT.RIGID_BODY_VELOCITY
                 )
+                self._cache_view_index_map(self._bindings[TT.RIGID_BODY_POSE], key="rigid_body_view")
             except Exception as exc:
                 self._warn_once(
                     "rigid-binding-create-failed",
@@ -377,6 +378,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
                         "velocity": vel_binding,
                     }
                 )
+                self._cache_view_index_map(pose_binding, key=f"articulation_view::{root_path}")
             except Exception as exc:
                 self._warn_once(
                     f"articulation-binding-create-failed-{root_path}",
@@ -388,6 +390,48 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
     def _get_binding(self, tensor_type: int):
         """Return the cached scene-wide binding for ``tensor_type`` or ``None`` if unavailable."""
         return self._bindings.get(tensor_type)
+
+    def _split_env_relative_path(self, path: str) -> tuple[int | None, str]:
+        """Extract ``(env_id, relative_path)`` from a prim path.
+
+        Args:
+            path: Full prim path, e.g. ``/World/envs/env_3/Robot/link_a``.
+
+        Returns:
+            Tuple ``(env_id, relative_path)``. ``env_id`` is ``None`` when the
+            path is not under ``/World/envs/env_<i>``.
+        """
+        match = re.search(r"/World/envs/env_(\d+)(/.*)", path)
+        return (int(match.group(1)), match.group(2)) if match else (None, path)
+
+    def _cache_view_index_map(self, binding, key: str) -> None:
+        """Build a Newton-index → binding-row reorder tensor for ``key``.
+
+        The binding exposes ``prim_paths`` in pattern-match (binding-row) order.
+        Newton bodies are ordered by ``self._rigid_body_paths``. This helper
+        builds a tensor where entry ``i`` holds the binding row for Newton body
+        ``i``, or ``-1`` when the body is not owned by this binding (e.g. a body
+        path belonging to a different articulation).
+
+        Args:
+            binding: ovphysx ``TensorBinding`` exposing a ``prim_paths`` attribute.
+            key: Cache key (``"rigid_body_view"`` or ``f"articulation_view::{root_path}"``).
+        """
+        prim_paths = getattr(binding, "prim_paths", None)
+        if not prim_paths or not self._rigid_body_paths:
+            return
+        view_map: dict[tuple[int | None, str], int] = {}
+        for view_idx, path in enumerate(prim_paths):
+            env_id, rel = self._split_env_relative_path(path)
+            view_map[(env_id, rel)] = view_idx
+        order: list[int] = []
+        for body_idx, path in enumerate(self._rigid_body_paths):
+            env_id, rel = self._split_env_relative_path(path)
+            view_idx = view_map.get((env_id, rel))
+            if view_idx is None:
+                view_idx = view_map.get((None, rel))
+            order.append(view_idx if view_idx is not None else -1)
+        self._view_order_tensors[key] = torch.tensor(order, dtype=torch.long, device=self._device)
 
     # ---- Pose read pipeline --------------------------------------------------------------
 

@@ -337,3 +337,20 @@ def test_get_velocities_returns_dict_when_rigid_binding_present(stub_provider):
 def test_get_velocities_returns_none_when_no_bindings(stub_provider):
     """``get_velocities`` returns ``None`` when no velocity binding exists."""
     assert stub_provider.get_velocities() is None
+
+
+def test_cache_view_index_map_aligns_binding_to_newton_order(stub_provider):
+    """``_cache_view_index_map`` maps binding row indices to Newton body indices.
+
+    The binding reports its rows in pattern-match order; we reorder by matching prim
+    paths against the Newton body label list.
+    """
+    stub_provider._rigid_body_paths = [
+        "/World/envs/env_0/Cube",
+        "/World/envs/env_0/Sphere",
+    ]
+    binding = SimpleNamespace(prim_paths=["/World/envs/env_0/Sphere", "/World/envs/env_0/Cube"])
+    stub_provider._cache_view_index_map(binding, key="rigid_body_view")
+    order = stub_provider._view_order_tensors["rigid_body_view"]
+    # Newton index 0 (Cube) maps to binding row 1; Newton index 1 (Sphere) maps to binding row 0.
+    assert order.tolist() == [1, 0]

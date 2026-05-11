@@ -344,11 +344,15 @@ def test_multi_mesh_consumes_clone_plan_without_usd_object_clones(sim_ground):
     # This test intentionally does not call usd_replicate() for the object
     # targets. It models the post-clone contract the scene publishes when object
     # destinations are represented by ClonePlan metadata instead of USD prims.
+    env_root_poses = torch.zeros((num_envs, 7), dtype=torch.float32, device=sim.device)
+    env_root_poses[:, 0] = torch.arange(num_envs, dtype=torch.float32, device=sim.device) * 3.0
+    env_root_poses[:, 6] = 1.0
     sim.set_clone_plan(
         ClonePlan(
             sources=["/World/envs/env_0/Object", "/World/envs/env_1/Object"],
             destinations=["/World/envs/env_{}/Object", "/World/envs/env_{}/Object"],
             clone_mask=torch.tensor([[True, False, True], [False, True, False]], dtype=torch.bool, device=sim.device),
+            env_root_poses=env_root_poses,
         )
     )
     sim_utils.update_stage()

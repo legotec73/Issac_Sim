@@ -27,9 +27,16 @@ from .kernels import fill_float2d_masked_kernel, fill_vec3_inf_kernel
 from .multi_mesh_ray_caster_data import MultiMeshRayCasterData
 
 if TYPE_CHECKING:
+    from isaaclab.cloner import ClonePlan
+
     from .multi_mesh_ray_caster_cfg import MultiMeshRayCasterCfg
 
+    _RaycastTargetCfg = MultiMeshRayCasterCfg.RaycastTargetCfg
+
 logger = logging.getLogger(__name__)
+
+_MeshRecord = tuple[int, tuple[float, float, float], tuple[float, float, float, float]]
+"""``(warp mesh id, world position, world quaternion (x, y, z, w))`` for one mesh placement."""
 
 
 class BaseMultiMeshRayCaster(BaseRayCaster):
@@ -101,8 +108,8 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
             else:
                 self._raycast_targets_cfg.append(target)
 
-        for cfg in self._raycast_targets_cfg:
-            cfg.prim_expr = cfg.prim_expr.format(ENV_REGEX_NS="/World/envs/env_.*")
+        for target_cfg in self._raycast_targets_cfg:
+            target_cfg.prim_expr = target_cfg.prim_expr.format(ENV_REGEX_NS="/World/envs/env_.*")
 
         self._data = MultiMeshRayCasterData()
 
@@ -132,157 +139,153 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
     """
 
     def _initialize_warp_meshes(self):
-        """Initialize mesh buffers, using ClonePlan rows for env-scoped targets when available."""
-        plan = SimulationContext.instance().get_clone_plan() if SimulationContext.instance() is not None else None
-        if plan is None or not any(
-            self._collect_clone_plan_matches(plan, cfg.prim_expr) for cfg in self._raycast_targets_cfg
-        ):
-            self._initialize_warp_meshes_from_stage()
-            return
-        self._initialize_warp_meshes_from_clone_plan(plan)
-
-    def _initialize_warp_meshes_from_clone_plan(self, plan) -> None:
-        """Initialize rectangular mesh buffers from ClonePlan source rows.
-
-        The current PR keeps the existing rectangular kernel ABI. Environments
-        with fewer meshes than the target maximum are padded with a valid mesh
-        placed far outside the ray-cast range. A follow-up PR can replace this
-        padded representation with a new kernel.
-        """
-        target_records_by_expr: dict[
-            str, list[list[tuple[int, tuple[float, float, float], tuple[float, float, float, float]]]]
-        ] = {}
+        """Initialize mesh buffers from the ClonePlan when env-scoped, else from the stage."""
+        sim = SimulationContext.instance()
+        plan = sim.get_clone_plan() if sim is not None else None
+        target_records_by_expr: dict[str, list[list[_MeshRecord]]] = {}
         dummy_mesh_id: int | None = None
         self._mesh_views = []
 
+        # Build one per-env mesh list for each configured raycast target.
         for target_cfg in self._raycast_targets_cfg:
-            records_per_env: list[list[tuple[int, tuple[float, float, float], tuple[float, float, float, float]]]] = [
-                [] for _ in range(self._num_envs)
-            ]
-            matches = self._collect_clone_plan_matches(plan, target_cfg.prim_expr)
-            if matches:
-                for row, source_root, source_expr in matches:
-                    target_prims = sim_utils.find_matching_prims(source_expr)
-                    if len(target_prims) == 0:
-                        raise RuntimeError(
-                            f"ClonePlan row source '{source_root}' matched target '{target_cfg.prim_expr}', "
-                            f"but no prototype prims matched '{source_expr}'."
-                        )
-                    prototype_records = []
-                    for target_prim in target_prims:
-                        mesh_id = self._load_target_prim_warp_mesh(target_prim, target_cfg)
-                        dummy_mesh_id = mesh_id if dummy_mesh_id is None else dummy_mesh_id
-                        source_root_prim = self.stage.GetPrimAtPath(source_root)
-                        local_pos, local_quat = sim_utils.resolve_prim_pose(target_prim, source_root_prim)
-                        prototype_records.append((mesh_id, local_pos, local_quat))
-
-                    active_envs = plan.clone_mask[row].nonzero(as_tuple=False).squeeze(-1).tolist()
-                    for env_id in active_envs:
-                        root_pos_t, root_quat_t = self._clone_plan_destination_pose(
-                            source_root, plan.destinations[row], env_id
-                        )
-                        for mesh_id, local_pos, local_quat in prototype_records:
-                            local_pos_t = torch.tensor([local_pos], dtype=torch.float32, device=self.device)
-                            local_quat_t = torch.tensor([local_quat], dtype=torch.float32, device=self.device)
-                            mesh_pos_t, mesh_quat_t = math_utils.combine_frame_transforms(
-                                root_pos_t, root_quat_t, local_pos_t, local_quat_t
-                            )
-                            records_per_env[env_id].append(
-                                (
-                                    mesh_id,
-                                    tuple(float(v) for v in mesh_pos_t[0].tolist()),
-                                    tuple(float(v) for v in mesh_quat_t[0].tolist()),
-                                )
-                            )
-            else:
-                target_prims = sim_utils.find_matching_prims(target_cfg.prim_expr)
-                if len(target_prims) == 0:
-                    raise RuntimeError(f"Failed to find a prim at path expression: {target_cfg.prim_expr}")
-                records = []
-                for target_prim in target_prims:
-                    mesh_id = self._load_target_prim_warp_mesh(target_prim, target_cfg)
-                    dummy_mesh_id = mesh_id if dummy_mesh_id is None else dummy_mesh_id
-                    pos, quat = sim_utils.resolve_prim_pose(target_prim)
-                    records.append((mesh_id, tuple(float(v) for v in pos), tuple(float(v) for v in quat)))
-                for env_id in range(self._num_envs):
-                    records_per_env[env_id].extend(records)
-
+            records_per_env, dummy_mesh_id = self._build_mesh_records(target_cfg, plan, dummy_mesh_id)
             self._num_meshes_per_env[target_cfg.prim_expr] = max(len(records) for records in records_per_env)
             target_records_by_expr[target_cfg.prim_expr] = records_per_env
             self._mesh_views.append(
                 self._create_tracked_target_view(target_cfg.prim_expr) if target_cfg.track_mesh_transforms else None
             )
 
-        self._install_rectangular_mesh_table(target_records_by_expr, dummy_mesh_id)
+        if dummy_mesh_id is None:
+            raise RuntimeError(
+                f"No meshes found for ray-casting! Please check the mesh prim paths: {self.cfg.mesh_prim_paths}"
+            )
 
-    def _collect_clone_plan_matches(self, plan, target_expr: str) -> list[tuple[int, str, str]]:
-        target_env0 = _target_expr_for_env(target_expr, 0)
-        matches: list[tuple[int, str, str]] = []
-        for row, (source_root, destination_template) in enumerate(zip(plan.sources, plan.destinations)):
-            if "{}" not in destination_template:
-                continue
-            destination_env0 = destination_template.format(0)
-            if target_env0 == destination_env0:
-                relative_expr = ""
-            elif target_env0.startswith(destination_env0 + "/"):
-                relative_expr = target_env0[len(destination_env0) :]
-            else:
-                continue
-            matches.append((row, source_root, source_root + relative_expr))
-        return matches
+        dummy_record = (dummy_mesh_id, (1.0e9, 1.0e9, 1.0e9), (0.0, 0.0, 0.0, 1.0))
+        multi_mesh_ids_flattened: list[list[int]] = []
+        mesh_positions: list[list[tuple[float, float, float]]] = []
+        mesh_orientations: list[list[tuple[float, float, float, float]]] = []
 
-    def _clone_plan_destination_pose(
-        self, source_root: str, destination_template: str, env_id: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        destination_path = destination_template.format(env_id)
-        destination_prim = self.stage.GetPrimAtPath(destination_path)
-        if destination_prim is not None and destination_prim.IsValid():
-            pos, quat = sim_utils.resolve_prim_pose(destination_prim)
-        else:
-            # USD-skip cloning may omit the destination object prim entirely.
-            # Walk to the nearest authored destination ancestor and preserve the
-            # source root's local pose under the matching source ancestor.
-            ancestor_path = destination_path
-            missing_depth = 0
-            ancestor_prim = None
-            while ancestor_path and ancestor_path != "/":
-                ancestor_path = ancestor_path.rsplit("/", 1)[0] or "/"
-                missing_depth += 1
-                ancestor_prim = self.stage.GetPrimAtPath(ancestor_path)
-                if ancestor_prim is not None and ancestor_prim.IsValid():
-                    break
+        # Pack all targets into the rectangular table used by the Warp kernel.
+        for env_id in range(self._num_envs):
+            meshes_in_env: list[int] = []
+            positions_in_env: list[tuple[float, float, float]] = []
+            orientations_in_env: list[tuple[float, float, float, float]] = []
+            for target_cfg in self._raycast_targets_cfg:
+                records = list(target_records_by_expr[target_cfg.prim_expr][env_id])
+                records.extend([dummy_record] * (self._num_meshes_per_env[target_cfg.prim_expr] - len(records)))
+                for mesh_id, pos, quat in records:
+                    meshes_in_env.append(mesh_id)
+                    positions_in_env.append(pos)
+                    orientations_in_env.append(quat)
+            multi_mesh_ids_flattened.append(meshes_in_env)
+            mesh_positions.append(positions_in_env)
+            mesh_orientations.append(orientations_in_env)
 
-            source_ancestor_path = source_root
-            for _ in range(missing_depth):
-                source_ancestor_path = source_ancestor_path.rsplit("/", 1)[0] or "/"
-            source_root_prim = self.stage.GetPrimAtPath(source_root)
-            source_ancestor_prim = self.stage.GetPrimAtPath(source_ancestor_path)
-            if (
-                ancestor_prim is None
-                or not ancestor_prim.IsValid()
-                or source_root_prim is None
-                or not source_root_prim.IsValid()
-                or source_ancestor_prim is None
-                or not source_ancestor_prim.IsValid()
-            ):
-                pos = (0.0, 0.0, 0.0)
-                quat = (0.0, 0.0, 0.0, 1.0)
-            else:
-                ancestor_pos, ancestor_quat = sim_utils.resolve_prim_pose(ancestor_prim)
-                local_pos, local_quat = sim_utils.resolve_prim_pose(source_root_prim, source_ancestor_prim)
-                ancestor_pos_t = torch.tensor([ancestor_pos], dtype=torch.float32, device=self.device)
-                ancestor_quat_t = torch.tensor([ancestor_quat], dtype=torch.float32, device=self.device)
-                local_pos_t = torch.tensor([local_pos], dtype=torch.float32, device=self.device)
-                local_quat_t = torch.tensor([local_quat], dtype=torch.float32, device=self.device)
-                pos_t, quat_t = math_utils.combine_frame_transforms(
-                    ancestor_pos_t, ancestor_quat_t, local_pos_t, local_quat_t
-                )
-                pos = tuple(float(v) for v in pos_t[0].tolist())
-                quat = tuple(float(v) for v in quat_t[0].tolist())
-        return (
-            torch.tensor([pos], dtype=torch.float32, device=self.device),
-            torch.tensor([quat], dtype=torch.float32, device=self.device),
+        total_n_meshes_per_env = len(multi_mesh_ids_flattened[0])
+        self._mesh_ids_wp = wp.array2d(multi_mesh_ids_flattened, dtype=wp.uint64, device=self.device)
+        self._mesh_positions_w = wp.zeros((self._num_envs, total_n_meshes_per_env), dtype=wp.vec3, device=self.device)
+        self._mesh_orientations_w = wp.zeros(
+            (self._num_envs, total_n_meshes_per_env), dtype=wp.quat, device=self.device
         )
+        self._mesh_positions_w_torch = wp.to_torch(self._mesh_positions_w)
+        self._mesh_orientations_w_torch = wp.to_torch(self._mesh_orientations_w)
+        self._mesh_positions_w_torch[:] = torch.tensor(mesh_positions, dtype=torch.float32, device=self.device)
+        self._mesh_orientations_w_torch[:] = torch.tensor(mesh_orientations, dtype=torch.float32, device=self.device)
+
+    def _build_mesh_records(self, target_cfg: _RaycastTargetCfg, plan: ClonePlan | None, dummy_mesh_id: int | None):
+        """Build mesh records for the target configuration."""
+        records_per_env: list[list[_MeshRecord]] = [[] for _ in range(self._num_envs)]
+        target_in_plan = False
+
+        # Prefer ClonePlan data for env-scoped targets; destination USD prims may not exist.
+        if plan is not None:
+            target_path = re.sub(r"env_\.\*", "env_0", target_cfg.prim_expr)
+            for row, (source_root, destination_template) in enumerate(zip(plan.sources, plan.destinations)):
+                if "{}" not in destination_template:
+                    continue
+
+                dest_path = destination_template.format(0)
+                suffix = target_path.removeprefix(dest_path)
+                if suffix == target_path or (suffix and not suffix.startswith("/")):
+                    continue
+
+                target_in_plan = True
+                env_ids = plan.clone_mask[row].nonzero(as_tuple=False).squeeze(-1)
+                if env_ids.numel() == 0:
+                    continue
+
+                # Load meshes from the authored source row.
+                source_prims = sim_utils.find_matching_prims(source_root + suffix)
+                if not source_prims:
+                    raise RuntimeError(f"No ClonePlan source prims matched '{source_root + suffix}'.")
+
+                # Measure source mesh poses relative to their source env root.
+                env_root_prefix = destination_template[: destination_template.index("{}")]
+                source_env_id = source_root[len(env_root_prefix) :].split("/", 1)[0]
+                source_env_root_path = env_root_prefix + source_env_id
+                source_env_root = self.stage.GetPrimAtPath(source_env_root_path)
+                if source_env_root is None or not source_env_root.IsValid():
+                    raise RuntimeError(f"Expected USD prim at '{source_env_root_path}' but none was authored.")
+
+                mesh_ids: list[int] = []
+                local_positions: list[tuple[float, float, float]] = []
+                local_orientations: list[tuple[float, float, float, float]] = []
+                for source_prim in source_prims:
+                    mesh_id = self._load_target_prim_warp_mesh(source_prim, target_cfg)
+                    dummy_mesh_id = mesh_id if dummy_mesh_id is None else dummy_mesh_id
+                    pos, quat = sim_utils.resolve_prim_pose(source_prim, source_env_root)
+                    mesh_ids.append(mesh_id)
+                    local_positions.append((float(pos[0]), float(pos[1]), float(pos[2])))
+                    local_orientations.append((float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])))
+
+                # Place each source mesh under every env selected by the clone mask.
+                env_poses = plan.env_root_poses.to(self.device, dtype=torch.float32)[env_ids]
+                env_pos = env_poses[:, :3].repeat_interleave(len(source_prims), dim=0)
+                env_quat = env_poses[:, 3:].repeat_interleave(len(source_prims), dim=0)
+                local_pos = torch.tensor(local_positions, dtype=torch.float32, device=self.device)
+                local_quat = torch.tensor(local_orientations, dtype=torch.float32, device=self.device)
+                local_pos = local_pos.repeat(env_ids.numel(), 1)
+                local_quat = local_quat.repeat(env_ids.numel(), 1)
+                world_pos, world_quat = math_utils.combine_frame_transforms(env_pos, env_quat, local_pos, local_quat)
+                world_pos = world_pos.view(env_ids.numel(), len(source_prims), 3).tolist()
+                world_quat = world_quat.view(env_ids.numel(), len(source_prims), 4).tolist()
+
+                for env_index, env_id in enumerate(env_ids.tolist()):
+                    for prototype_index, mesh_id in enumerate(mesh_ids):
+                        pos = tuple(float(v) for v in world_pos[env_index][prototype_index])
+                        quat = tuple(float(v) for v in world_quat[env_index][prototype_index])
+                        records_per_env[env_id].append((mesh_id, pos, quat))
+
+            if target_in_plan:
+                return records_per_env, dummy_mesh_id
+
+        # Fall back to authored USD prims for global targets and scenes without ClonePlan data.
+        target_prims = sim_utils.find_matching_prims(target_cfg.prim_expr)
+        if not target_prims:
+            raise RuntimeError(f"Failed to find a prim at path expression: {target_cfg.prim_expr}")
+
+        records: list[_MeshRecord] = []
+        for target_prim in target_prims:
+            mesh_id = self._load_target_prim_warp_mesh(target_prim, target_cfg)
+            dummy_mesh_id = mesh_id if dummy_mesh_id is None else dummy_mesh_id
+            pos, quat = sim_utils.resolve_prim_pose(target_prim)
+            pos = (float(pos[0]), float(pos[1]), float(pos[2]))
+            quat = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+            records.append((mesh_id, pos, quat))
+
+        if len(records) == 1:
+            return [list(records) for _ in range(self._num_envs)], dummy_mesh_id
+
+        # Multiple USD matches are expected to be laid out evenly by environment.
+        if len(records) % self._num_envs != 0:
+            raise RuntimeError(
+                f"Target expression '{target_cfg.prim_expr}' matched {len(records)} mesh records, "
+                f"which cannot be evenly partitioned across {self._num_envs} environments."
+            )
+        n_meshes = len(records) // self._num_envs
+        records_per_env = [records[env_id * n_meshes : (env_id + 1) * n_meshes] for env_id in range(self._num_envs)]
+
+        return records_per_env, dummy_mesh_id
 
     def _load_target_prim_warp_mesh(self, target_prim, target_cfg) -> int:
         prim_key = (str(target_prim.GetPath()), self._device)
@@ -337,89 +340,6 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
 
     def _create_tracked_target_view(self, target_prim_path: str):
         raise NotImplementedError("Tracked multi-mesh targets must be implemented by the active physics backend.")
-
-    def _initialize_warp_meshes_from_stage(self):
-        """Parse mesh prim expressions from USD and install the rectangular mesh table."""
-        target_records_by_expr: dict[
-            str, list[list[tuple[int, tuple[float, float, float], tuple[float, float, float, float]]]]
-        ] = {}
-        dummy_mesh_id: int | None = None
-        self._mesh_views = []
-
-        for target_cfg in self._raycast_targets_cfg:
-            target_prims = sim_utils.find_matching_prims(target_cfg.prim_expr)
-            if len(target_prims) == 0:
-                raise RuntimeError(f"Failed to find a prim at path expression: {target_cfg.prim_expr}")
-
-            records = []
-            for target_prim in target_prims:
-                mesh_id = self._load_target_prim_warp_mesh(target_prim, target_cfg)
-                dummy_mesh_id = mesh_id if dummy_mesh_id is None else dummy_mesh_id
-                pos, quat = sim_utils.resolve_prim_pose(target_prim)
-                records.append((mesh_id, tuple(float(v) for v in pos), tuple(float(v) for v in quat)))
-
-            if len(target_prims) == 1:
-                per_env_records = [records for _ in range(self._num_envs)]
-            else:
-                if len(records) % self._num_envs != 0:
-                    raise RuntimeError(
-                        f"Target expression '{target_cfg.prim_expr}' matched {len(records)} mesh records, "
-                        f"which cannot be evenly partitioned across {self._num_envs} environments."
-                    )
-                n_meshes = len(records) // self._num_envs
-                per_env_records = [records[i * n_meshes : (i + 1) * n_meshes] for i in range(self._num_envs)]
-
-            self._num_meshes_per_env[target_cfg.prim_expr] = max(len(env_records) for env_records in per_env_records)
-            target_records_by_expr[target_cfg.prim_expr] = per_env_records
-            self._mesh_views.append(
-                self._create_tracked_target_view(target_cfg.prim_expr) if target_cfg.track_mesh_transforms else None
-            )
-
-        self._install_rectangular_mesh_table(target_records_by_expr, dummy_mesh_id)
-
-    def _install_rectangular_mesh_table(
-        self,
-        target_records_by_expr: dict[
-            str, list[list[tuple[int, tuple[float, float, float], tuple[float, float, float, float]]]]
-        ],
-        dummy_mesh_id: int | None,
-    ) -> None:
-        """Pack per-target mesh records into the rectangular table used by the existing kernel."""
-        if dummy_mesh_id is None:
-            raise RuntimeError(
-                f"No meshes found for ray-casting! Please check the mesh prim paths: {self.cfg.mesh_prim_paths}"
-            )
-
-        dummy_record = (dummy_mesh_id, (1.0e9, 1.0e9, 1.0e9), (0.0, 0.0, 0.0, 1.0))
-        multi_mesh_ids_flattened: list[list[int]] = []
-        mesh_positions: list[list[tuple[float, float, float]]] = []
-        mesh_orientations: list[list[tuple[float, float, float, float]]] = []
-
-        for env_id in range(self._num_envs):
-            meshes_in_env: list[int] = []
-            positions_in_env: list[tuple[float, float, float]] = []
-            orientations_in_env: list[tuple[float, float, float, float]] = []
-            for target_cfg in self._raycast_targets_cfg:
-                records = list(target_records_by_expr[target_cfg.prim_expr][env_id])
-                records.extend([dummy_record] * (self._num_meshes_per_env[target_cfg.prim_expr] - len(records)))
-                for mesh_id, pos, quat in records:
-                    meshes_in_env.append(mesh_id)
-                    positions_in_env.append(pos)
-                    orientations_in_env.append(quat)
-            multi_mesh_ids_flattened.append(meshes_in_env)
-            mesh_positions.append(positions_in_env)
-            mesh_orientations.append(orientations_in_env)
-
-        total_n_meshes_per_env = len(multi_mesh_ids_flattened[0])
-        self._mesh_ids_wp = wp.array2d(multi_mesh_ids_flattened, dtype=wp.uint64, device=self.device)
-        self._mesh_positions_w = wp.zeros((self._num_envs, total_n_meshes_per_env), dtype=wp.vec3, device=self.device)
-        self._mesh_orientations_w = wp.zeros(
-            (self._num_envs, total_n_meshes_per_env), dtype=wp.quat, device=self.device
-        )
-        self._mesh_positions_w_torch = wp.to_torch(self._mesh_positions_w)
-        self._mesh_orientations_w_torch = wp.to_torch(self._mesh_orientations_w)
-        self._mesh_positions_w_torch[:] = torch.tensor(mesh_positions, dtype=torch.float32, device=self.device)
-        self._mesh_orientations_w_torch[:] = torch.tensor(mesh_orientations, dtype=torch.float32, device=self.device)
 
     def _initialize_rays_impl(self):
         super()._initialize_rays_impl()
@@ -545,6 +465,3 @@ def _registered_points_idx(points: np.ndarray, registered_points: list[np.ndarra
     return -1
 
 
-def _target_expr_for_env(target_expr: str, env_id: int) -> str:
-    """Render the common Isaac Lab env regex for one concrete environment."""
-    return re.sub(r"env_\.\*", f"env_{env_id}", target_expr)

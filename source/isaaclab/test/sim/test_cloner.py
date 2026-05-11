@@ -223,11 +223,14 @@ def test_clone_decorator_wildcard_patterns(
 
 def test_make_clone_plan_returns_flat_source_rows(sim):
     """make_clone_plan exposes the flat source-to-env mask used by scene cloning."""
+    env_root_poses = torch.zeros((4, 7), dtype=torch.float32, device=sim.cfg.device)
+    env_root_poses[:, 6] = 1.0
     plan = make_clone_plan(
         [["/World/envs/env_0/Object", "/World/envs/env_1/Object"]],
         ["/World/envs/env_{}/Object"],
         num_clones=4,
         clone_strategy=sequential,
+        env_root_poses=env_root_poses,
         device=sim.cfg.device,
     )
 

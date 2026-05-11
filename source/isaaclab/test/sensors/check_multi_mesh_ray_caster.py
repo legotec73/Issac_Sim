@@ -105,14 +105,16 @@ def design_scene(sim: SimulationContext, num_envs: int = 2048):
     # Publish a trivial homogeneous ClonePlan so consumers (e.g. multi-mesh ray-caster's
     # target tracker) can drive per-env work via clone_mask. Mirrors InteractiveScene's
     # synthesis path for hand-authored scenes that bypass it.
-    sim.set_clone_plans(
-        {
-            env_fmt: lab_cloner.ClonePlan(
-                dest_template=env_fmt,
-                prototype_paths=[env_fmt.format(0)],
-                clone_mask=torch.ones((1, num_envs), dtype=torch.bool),
-            )
-        }
+    env_root_poses = torch.zeros((num_envs, 7), dtype=torch.float32, device=sim.device)
+    env_root_poses[:, :3] = env_origins
+    env_root_poses[:, 6] = 1.0
+    sim.set_clone_plan(
+        lab_cloner.ClonePlan(
+            sources=(env_fmt.format(0),),
+            destinations=(env_fmt,),
+            clone_mask=torch.ones((1, num_envs), dtype=torch.bool, device=sim.device),
+            env_root_poses=env_root_poses,
+        )
     )
     # PhysX-only optimization: filter collisions across env clones. Skip on Newton —
     # PhysxSceneAPI isn't applied there and the cloner helper is PhysX-specific.

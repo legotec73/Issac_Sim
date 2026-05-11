@@ -103,6 +103,7 @@ def make_clone_plan(
     destinations: Sequence[str],
     num_clones: int,
     clone_strategy: callable,
+    env_root_poses: torch.Tensor,
     device: str = "cpu",
 ) -> ClonePlan:
     """Construct a cloning plan mapping prototype prims to per-environment destinations.
@@ -116,6 +117,8 @@ def make_clone_plan(
         num_clones: Number of environments to populate.
         clone_strategy: Function that picks a prototype combo per environment; signature
             ``clone_strategy(combos: Tensor, num_clones: int, device: str) -> Tensor[num_clones, num_groups]``.
+        env_root_poses: World pose of each env's root xform [m, m, m, unitless quaternion].
+            Shape ``[num_clones, 7]`` packed as ``(x, y, z, qx, qy, qz, qw)``.
         device: Torch device for tensors in the plan. Defaults to ``"cpu"``.
 
     Returns:
@@ -129,6 +132,8 @@ def make_clone_plan(
     group_sizes = [len(group) for group in sources]
     if any(size == 0 for size in group_sizes):
         raise ValueError("Source groups must not be empty.")
+    if env_root_poses.shape != (num_clones, 7):
+        raise ValueError(f"Expected env_root_poses of shape ({num_clones}, 7), got {tuple(env_root_poses.shape)}.")
 
     # 1) Flatten into src and dest lists
     src = tuple(p for group in sources for p in group)
@@ -150,7 +155,7 @@ def make_clone_plan(
 
     masking = torch.zeros((sum(group_sizes), num_clones), dtype=torch.bool, device=device)
     masking[rows, cols] = True
-    return ClonePlan(sources=src, destinations=dest, clone_mask=masking)
+    return ClonePlan(sources=src, destinations=dest, clone_mask=masking, env_root_poses=env_root_poses)
 
 
 def usd_replicate(

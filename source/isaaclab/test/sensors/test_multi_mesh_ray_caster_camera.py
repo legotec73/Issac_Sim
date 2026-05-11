@@ -492,6 +492,9 @@ def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
         env_ids,
         mask=torch.cat([robot_mask, object_mask], dim=0),
     )
+    env_root_poses = torch.zeros((num_envs, 7), dtype=torch.float32, device=sim.device)
+    env_root_poses[:, :3] = env_origins
+    env_root_poses[:, 6] = 1.0
     sim.set_clone_plan(
         ClonePlan(
             sources=[
@@ -507,6 +510,7 @@ def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
                 env_fmt + "/Object",
             ],
             clone_mask=torch.cat([robot_mask, object_mask], dim=0),
+            env_root_poses=env_root_poses,
         )
     )
     sim_utils.update_stage()

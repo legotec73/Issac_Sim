@@ -177,7 +177,8 @@ class InteractiveScene:
         self.env_fmt = self.env_regex_ns.replace(".*", "{}")
         # allocate env indices
         self._ALL_INDICES = torch.arange(self.cfg.num_envs, dtype=torch.long, device=self.device)
-        self._default_env_origins, _ = cloner.grid_transforms(self.num_envs, self.cfg.env_spacing, device=self.device)
+        env_origins, env_quat = cloner.grid_transforms(self.num_envs, self.cfg.env_spacing, device=self.device)
+        self._default_env_root_poses = torch.cat([env_origins, env_quat], dim=-1)
         # copy empty prim of env_0 to env_1, env_2, ..., env_{num_envs-1} with correct location.
         # Suspend Fabric's USD notice listener: scene-init is followed by ``SimulationContext.reset``,
         # which does the Fabric resync naturally — re-enabling here would just trigger a redundant batch.
@@ -190,7 +191,7 @@ class InteractiveScene:
                 [self.env_fmt.format(0)],
                 [self.env_fmt],
                 self._ALL_INDICES,
-                positions=self._default_env_origins,
+                positions=self._default_env_root_poses[:, :3],
             )
 
         self._global_prim_paths = list()
@@ -203,6 +204,7 @@ class InteractiveScene:
                 sources=(self.env_fmt.format(0),),
                 destinations=(self.env_fmt,),
                 clone_mask=torch.ones((1, self.num_envs), device=self.device, dtype=torch.bool),
+                env_root_poses=self._default_env_root_poses,
             )
 
         # Aggregate scene-data requirements from declared visualizers and constructed sensors,
@@ -267,6 +269,7 @@ class InteractiveScene:
                 sources=(self.env_fmt.format(0),),
                 destinations=(self.env_fmt,),
                 clone_mask=torch.ones((1, self.num_envs), device=self.device, dtype=torch.bool),
+                env_root_poses=self._default_env_root_poses,
             )
 
         plan = cloner.make_clone_plan(
@@ -274,6 +277,7 @@ class InteractiveScene:
             [destination for _, destination, _ in groups],
             self.num_envs,
             self.cloner_cfg.clone_strategy,
+            self._default_env_root_poses,
             self.device,
         )
 
@@ -291,7 +295,12 @@ class InteractiveScene:
             set_spawn_paths(spawn_cfg, paths)
             row += count
 
-        plan = cloner.ClonePlan(sources=tuple(sources), destinations=plan.destinations, clone_mask=plan.clone_mask)
+        plan = cloner.ClonePlan(
+            sources=tuple(sources),
+            destinations=plan.destinations,
+            clone_mask=plan.clone_mask,
+            env_root_poses=plan.env_root_poses,
+        )
         logger.debug("Built heterogeneous ClonePlan with %d source rows.", len(plan.sources))
         return plan
 
@@ -325,7 +334,7 @@ class InteractiveScene:
                 self.cloner_cfg.physics_clone_fn(
                     self.stage,
                     *replicate_args,
-                    positions=self._default_env_origins,
+                    positions=self._default_env_root_poses[:, :3],
                     device=self.cloner_cfg.device,
                 )
             if self.cloner_cfg.clone_usd:
@@ -334,7 +343,7 @@ class InteractiveScene:
                     and plan.sources[0] == self.env_fmt.format(0)
                     and plan.destinations == (self.env_fmt,)
                 )
-                usd_positions = self._default_env_origins if is_env_root_plan else None
+                usd_positions = self._default_env_root_poses[:, :3] if is_env_root_plan else None
                 cloner.usd_replicate(self.stage, *replicate_args, positions=usd_positions)
 
         # Publish to ``SimulationContext`` (the canonical owner). The :attr:`clone_plan`
@@ -498,7 +507,7 @@ class InteractiveScene:
         if self._terrain is not None:
             return self._terrain.env_origins
         else:
-            return self._default_env_origins
+            return self._default_env_root_poses[:, :3]
 
     @property
     def terrain(self) -> TerrainImporter | None:

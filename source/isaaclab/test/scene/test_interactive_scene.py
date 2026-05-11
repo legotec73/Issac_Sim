@@ -28,6 +28,12 @@ from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 
+def _identity_env_root_poses(num_envs: int) -> torch.Tensor:
+    poses = torch.zeros((num_envs, 7), dtype=torch.float32)
+    poses[:, 6] = 1.0
+    return poses
+
+
 @configclass
 class MySceneCfg(InteractiveSceneCfg):
     """Example scene configuration."""
@@ -155,11 +161,12 @@ def test_clone_environments_executes_env_root_plan_with_positions(monkeypatch: p
     )
     scene.env_fmt = "/World/envs/env_{}"
     scene._ALL_INDICES = torch.arange(3, dtype=torch.long)
-    scene._default_env_origins = torch.zeros((3, 3), dtype=torch.float32)
+    scene._default_env_root_poses = _identity_env_root_poses(3)
     scene._clone_plan = ClonePlan(
         sources=(scene.env_fmt.format(0),),
         destinations=(scene.env_fmt,),
         clone_mask=torch.ones((1, scene.num_envs), dtype=torch.bool),
+        env_root_poses=scene._default_env_root_poses,
     )
     # Avoid binding this unit test to global SimulationContext singleton state.
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
@@ -195,8 +202,8 @@ def test_clone_environments_executes_env_root_plan_with_positions(monkeypatch: p
     mapping = physics_calls[0][1][3]
     assert mapping.dtype == torch.bool
     assert mapping.shape == (1, scene.num_envs)
-    assert physics_calls[0][2]["positions"] is scene._default_env_origins
-    assert usd_calls[0][2]["positions"] is scene._default_env_origins
+    torch.testing.assert_close(physics_calls[0][2]["positions"], scene._default_env_root_poses[:, :3])
+    torch.testing.assert_close(usd_calls[0][2]["positions"], scene._default_env_root_poses[:, :3])
     assert len(set_plan_calls) == 1
     plan = set_plan_calls[-1]
     assert isinstance(plan, ClonePlan)
@@ -237,11 +244,13 @@ def test_clone_environments_executes_asset_level_plan_without_usd_positions(monk
     scene._sensors = {}
     scene.env_fmt = "/World/envs/env_{}"
     scene._ALL_INDICES = torch.arange(2, dtype=torch.long)
-    scene._default_env_origins = torch.ones((2, 3), dtype=torch.float32)
+    scene._default_env_root_poses = _identity_env_root_poses(2)
+    scene._default_env_root_poses[:, :3] = 1.0
     scene._clone_plan = ClonePlan(
         sources=("/World/envs/env_0/Object", "/World/envs/env_1/Object"),
         destinations=("/World/envs/env_{}/Object", "/World/envs/env_{}/Object"),
         clone_mask=torch.tensor([[True, False], [False, True]], dtype=torch.bool),
+        env_root_poses=scene._default_env_root_poses,
     )
 
     set_plan_calls: list = []
@@ -269,7 +278,7 @@ def test_clone_environments_executes_asset_level_plan_without_usd_positions(monk
     scene.clone_environments(copy_from_source=False)
 
     assert len(physics_calls) == 1
-    assert physics_calls[0][1]["positions"] is scene._default_env_origins
+    torch.testing.assert_close(physics_calls[0][1]["positions"], scene._default_env_root_poses[:, :3])
     assert len(usd_calls) == 1
     assert usd_calls[0][1]["positions"] is None
     assert set_plan_calls == [scene._clone_plan]
@@ -297,6 +306,7 @@ def test_build_clone_plan_from_cfg_plans_multi_and_single_spawners(monkeypatch: 
         ),
     )
     scene.env_fmt = "/World/envs/env_{}"
+    scene._default_env_root_poses = _identity_env_root_poses(scene.cfg.num_envs)
     scene.cloner_cfg = SimpleNamespace(clone_strategy=sequential)
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
 
@@ -333,6 +343,7 @@ def test_build_clone_plan_from_cfg_defaults_to_env0_plan(monkeypatch: pytest.Mon
         ),
     )
     scene.env_fmt = "/World/envs/env_{}"
+    scene._default_env_root_poses = _identity_env_root_poses(scene.cfg.num_envs)
     scene.cloner_cfg = SimpleNamespace(clone_strategy=sequential)
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
 
@@ -358,6 +369,7 @@ def test_build_clone_plan_from_cfg_returns_none_without_env_scoped_groups(monkey
         ),
     )
     scene.env_fmt = "/World/envs/env_{}"
+    scene._default_env_root_poses = _identity_env_root_poses(scene.cfg.num_envs)
     scene.cloner_cfg = SimpleNamespace(clone_strategy=sequential)
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
 
@@ -385,6 +397,7 @@ def test_build_clone_plan_from_cfg_sets_collection_member_paths(monkeypatch: pyt
         objects=RigidObjectCollectionCfg(rigid_objects={"cube": cube_cfg, "shape": shape_cfg}),
     )
     scene.env_fmt = "/World/envs/env_{}"
+    scene._default_env_root_poses = _identity_env_root_poses(scene.cfg.num_envs)
     scene.cloner_cfg = SimpleNamespace(clone_strategy=sequential)
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
 
@@ -418,6 +431,7 @@ def test_build_clone_plan_from_cfg_marks_unused_variants(monkeypatch: pytest.Mon
         ),
     )
     scene.env_fmt = "/World/envs/env_{}"
+    scene._default_env_root_poses = _identity_env_root_poses(scene.cfg.num_envs)
     scene.cloner_cfg = SimpleNamespace(clone_strategy=sequential)
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
 

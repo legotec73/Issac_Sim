@@ -35,7 +35,6 @@ def stub_provider():
     p._articulation_link_bindings = []
     p._xform_views = {}
     p._xform_view_failures = set()
-    p._view_body_index_map = {}
     p._view_order_tensors = {}
     p._pose_buf_num_bodies = 0
     p._positions_buf = None

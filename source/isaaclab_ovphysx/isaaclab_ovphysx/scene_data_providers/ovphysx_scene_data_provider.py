@@ -90,7 +90,6 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         self._articulation_link_bindings: list[Any] = []
         self._xform_views: dict[str, Any] = {}
         self._xform_view_failures: set[str] = set()
-        self._view_body_index_map: dict[str, list[int]] = {}
         self._view_order_tensors: dict[str, Any] = {}
 
         # Reused pose buffers (avoid per-call allocations).
@@ -238,7 +237,6 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             # Reset binding state — rebuilt lazily on next setup call.
             self._bindings.clear()
             self._articulation_link_bindings.clear()
-            self._view_body_index_map.clear()
             self._view_order_tensors.clear()
             self._xform_views.clear()
             self._xform_view_failures.clear()
@@ -412,6 +410,10 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         builds a tensor where entry ``i`` holds the binding row for Newton body
         ``i``, or ``-1`` when the body is not owned by this binding (e.g. a body
         path belonging to a different articulation).
+
+        Unlike the PhysX equivalent (which writes the tensor only when every body resolves),
+        OVPhysX allows partial coverage because multiple bindings (rigid + per-articulation)
+        each own a subset of bodies; consumers mask ``view_idx >= 0`` to drop unresolved rows.
 
         Args:
             binding: ovphysx ``TensorBinding`` exposing a ``prim_paths`` attribute.

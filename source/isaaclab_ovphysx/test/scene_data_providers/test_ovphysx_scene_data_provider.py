@@ -12,8 +12,6 @@ from types import SimpleNamespace
 import pytest
 from isaaclab_ovphysx.scene_data_providers import OvPhysxSceneDataProvider
 
-from isaaclab.physics.scene_data_requirements import SceneDataRequirement
-
 
 def _stage_with_envs(num_envs: int):
     """USD stage stub exposing ``/World/envs/env_<i>`` children of ``/World/envs``.
@@ -25,16 +23,6 @@ def _stage_with_envs(num_envs: int):
     envs_prim = SimpleNamespace(IsValid=lambda: True, GetChildren=lambda: children)
     return SimpleNamespace(
         GetPrimAtPath=lambda path: envs_prim if path == "/World/envs" else SimpleNamespace(IsValid=lambda: False)
-    )
-
-
-def _ctx(num_envs: int, *, requires_newton_model: bool = False) -> SimpleNamespace:
-    """SimulationContext stub: minimum attrs the provider reads at init."""
-    return SimpleNamespace(
-        physics_manager=type("OvPhysxManager", (), {"__name__": "OvPhysxManager"}),
-        device="cpu",
-        get_scene_data_requirements=lambda: SceneDataRequirement(requires_newton_model=requires_newton_model),
-        get_clone_plans=lambda: {},
     )
 
 

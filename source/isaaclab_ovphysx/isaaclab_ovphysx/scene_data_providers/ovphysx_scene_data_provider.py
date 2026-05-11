@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections import deque
 from typing import Any
 
 import torch
@@ -777,5 +778,78 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         return None
 
     def get_camera_transforms(self) -> dict[str, Any] | None:
-        """Return per-camera, per-env transforms (skeleton — lands in a later task)."""
-        return None
+        """Return per-camera, per-env transforms from a USD stage walk.
+
+        Walks the stage breadth-first, treats per-env camera paths
+        (``/World/envs/env_<i>/...``) as shared templates so visualizers can query
+        one camera path for all env instances, and pulls each prim's world pose via
+        :func:`isaaclab.sim.resolve_prim_pose`.
+
+        Returns:
+            ``{"order": [str], "positions": [[[x, y, z] | None]], "orientations": [[[x, y, z, w] | None]],
+            "num_envs": int}`` or ``None`` when the stage is unavailable.
+        """
+        if self._stage is None:
+            return None
+
+        import isaaclab.sim as isaaclab_sim
+
+        env_pattern = re.compile(r"(?P<root>/World/envs/env_)(?P<id>\d+)(?P<path>/.*)")
+        shared_paths: list[str] = []
+        instances: dict[str, list[tuple[int, str]]] = {}
+        num_envs = -1
+
+        # Breadth-first walk so we discover camera prims across the full stage.
+        stage_prims = deque([self._stage.GetPseudoRoot()])
+        while stage_prims:
+            prim = stage_prims.popleft()
+            prim_path = prim.GetPath().pathString
+
+            world_id = 0
+            template_path = prim_path
+            if match := env_pattern.match(prim_path):
+                # Normalize per-env path to a shared template key (env_%d/...) so
+                # visualizers can query one camera path for all env instances.
+                world_id = int(match.group("id"))
+                template_path = match.group("root") + "%d" + match.group("path")
+                if world_id > num_envs:
+                    num_envs = world_id
+
+            imageable = UsdGeom.Imageable(prim)
+            if imageable and imageable.ComputeVisibility() == UsdGeom.Tokens.invisible:
+                continue
+
+            if prim.IsA(UsdGeom.Camera):
+                if template_path not in instances:
+                    instances[template_path] = []
+                instances[template_path].append((world_id, prim_path))
+                if template_path not in shared_paths:
+                    shared_paths.append(template_path)
+
+            if hasattr(UsdGeom, "TraverseInstanceProxies"):
+                child_prims = prim.GetFilteredChildren(UsdGeom.TraverseInstanceProxies())
+            else:
+                child_prims = prim.GetChildren()
+            if child_prims:
+                stage_prims.extend(child_prims)
+
+        num_envs += 1
+        positions: list[list[list[float] | None]] = []
+        orientations: list[list[list[float] | None]] = []
+
+        for template_path in shared_paths:
+            per_world_pos: list[list[float] | None] = [None] * num_envs
+            per_world_ori: list[list[float] | None] = [None] * num_envs
+            for world_id, prim_path in instances.get(template_path, []):
+                if world_id < 0 or world_id >= num_envs:
+                    continue
+                prim = self._stage.GetPrimAtPath(prim_path)
+                if not prim.IsValid():
+                    continue
+                pos, ori = isaaclab_sim.resolve_prim_pose(prim)
+                per_world_pos[world_id] = [float(pos[0]), float(pos[1]), float(pos[2])]
+                per_world_ori[world_id] = [float(ori[0]), float(ori[1]), float(ori[2]), float(ori[3])]
+            positions.append(per_world_pos)
+            orientations.append(per_world_ori)
+
+        return {"order": shared_paths, "positions": positions, "orientations": orientations, "num_envs": num_envs}

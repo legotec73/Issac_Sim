@@ -353,3 +353,30 @@ def test_cache_view_index_map_aligns_binding_to_newton_order(stub_provider):
     order = stub_provider._view_order_tensors["rigid_body_view"]
     # Newton index 0 (Cube) maps to binding row 1; Newton index 1 (Sphere) maps to binding row 0.
     assert order.tolist() == [1, 0]
+
+
+def test_get_camera_transforms_empty_stage(stub_provider, monkeypatch):
+    """Empty stage → ``num_envs=0`` and empty order/positions/orientations lists."""
+    from pxr import UsdGeom
+
+    # UsdGeom.Imageable requires a real USD Prim; patch it to return a falsy stub so
+    # the visibility branch is skipped for our SimpleNamespace prims.
+    monkeypatch.setattr(UsdGeom, "Imageable", lambda prim: None)
+
+    stub_provider._stage = SimpleNamespace(
+        GetPseudoRoot=lambda: SimpleNamespace(
+            GetPath=lambda: SimpleNamespace(pathString="/"),
+            GetChildren=lambda: [],
+            GetFilteredChildren=lambda *a, **k: [],
+            IsA=lambda *a, **k: False,
+        ),
+        GetPrimAtPath=lambda path: SimpleNamespace(IsValid=lambda: False),
+    )
+    out = stub_provider.get_camera_transforms()
+    assert out == {"order": [], "positions": [], "orientations": [], "num_envs": 0}
+
+
+def test_get_camera_transforms_none_when_stage_none(stub_provider):
+    """``None`` stage → ``None`` return."""
+    stub_provider._stage = None
+    assert stub_provider.get_camera_transforms() is None

@@ -289,3 +289,51 @@ def test_read_poses_merges_rigid_and_articulation_bindings(stub_provider, monkey
     assert positions[0].tolist() == [1.0, 2.0, 3.0]
     assert positions[1].tolist() == [4.0, 5.0, 6.0]
     assert source == "merged"
+
+
+def test_get_transforms_returns_dict_when_merge_succeeds(stub_provider, monkeypatch):
+    """``get_transforms`` returns ``{positions, orientations}`` when the merge produces a result."""
+    import torch as _t
+
+    positions = _t.tensor([[1.0, 2.0, 3.0]])
+    orientations = _t.tensor([[0.0, 0.0, 0.0, 1.0]])
+    xform_mask = _t.zeros(1, dtype=_t.bool)
+    monkeypatch.setattr(
+        stub_provider,
+        "_read_poses_from_best_source",
+        lambda: (positions, orientations, "rigid_body", xform_mask),
+    )
+    out = stub_provider.get_transforms()
+    assert out is not None
+    assert _t.equal(out["positions"], positions)
+    assert _t.equal(out["orientations"], orientations)
+
+
+def test_get_transforms_returns_none_when_merge_fails(stub_provider, monkeypatch):
+    """``get_transforms`` returns ``None`` when the merge returns ``None``."""
+    monkeypatch.setattr(stub_provider, "_read_poses_from_best_source", lambda: None)
+    assert stub_provider.get_transforms() is None
+
+
+def test_get_velocities_returns_dict_when_rigid_binding_present(stub_provider):
+    """``get_velocities`` reads ``TT.RIGID_BODY_VELOCITY`` and splits into linear/angular."""
+    import torch as _t
+    import warp as _wp
+
+    _wp.init()
+
+    from isaaclab_ovphysx import tensor_types as TT
+
+    vel_torch = _t.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
+    binding = SimpleNamespace(read=lambda: _wp.from_torch(vel_torch))
+    stub_provider._bindings[TT.RIGID_BODY_VELOCITY] = binding
+
+    out = stub_provider.get_velocities()
+    assert out is not None
+    assert out["linear"].tolist() == [[1.0, 2.0, 3.0]]
+    assert out["angular"].tolist() == [[4.0, 5.0, 6.0]]
+
+
+def test_get_velocities_returns_none_when_no_bindings(stub_provider):
+    """``get_velocities`` returns ``None`` when no velocity binding exists."""
+    assert stub_provider.get_velocities() is None

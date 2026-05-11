@@ -658,12 +658,69 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         return out
 
     def get_transforms(self) -> dict[str, Any] | None:
-        """Return merged body transforms (skeleton — lands in a later task)."""
-        return None
+        """Return merged body transforms from ovphysx + FrameView reads.
+
+        Returns:
+            ``{"positions": Tensor[N, 3], "orientations": Tensor[N, 4]}`` (xyzw quaternion),
+            or ``None`` when no source produced poses for every body.
+        """
+        try:
+            result = self._read_poses_from_best_source()
+            if result is None:
+                return None
+            positions, orientations, _, _ = result
+            return {"positions": positions, "orientations": orientations}
+        except Exception as exc:
+            self._warn_once(
+                "get-transforms-failed",
+                "[OvPhysxSceneDataProvider] get_transforms() failed: %s",
+                exc,
+            )
+            return None
 
     def get_velocities(self) -> dict[str, Any] | None:
-        """Return body velocities (skeleton — lands in a later task)."""
-        return None
+        """Return linear/angular velocities aggregated across bindings.
+
+        Reads ``TT.RIGID_BODY_VELOCITY`` (when present) and each articulation's
+        ``TT.LINK_VELOCITY`` (when present) and concatenates the rows in
+        Newton body order. Falls back to ``None`` if no source is available.
+
+        Returns:
+            ``{"linear": Tensor[N, 3], "angular": Tensor[N, 3], "source": str}``,
+            or ``None`` when no velocity binding exists.
+        """
+        from isaaclab_ovphysx import tensor_types as TT
+
+        rigid = self._bindings.get(TT.RIGID_BODY_VELOCITY)
+        sources = []
+        if rigid is not None:
+            try:
+                vel = wp.to_torch(rigid.read())  # [N, 6]
+                sources.append(("rigid_body", vel))
+            except Exception as exc:
+                self._warn_once(
+                    "rigid-velocity-read-failed",
+                    "[OvPhysxSceneDataProvider] RIGID_BODY_VELOCITY read failed: %s",
+                    exc,
+                )
+        for entry in self._articulation_link_bindings:
+            try:
+                vel = wp.to_torch(entry["velocity"].read())  # [N, L, 6]
+                sources.append((f"articulation::{entry['root_path']}", vel.reshape(-1, 6)))
+            except Exception as exc:
+                self._warn_once(
+                    f"articulation-velocity-read-failed-{entry['root_path']}",
+                    "[OvPhysxSceneDataProvider] LINK_VELOCITY read failed for %s: %s",
+                    entry["root_path"],
+                    exc,
+                )
+
+        if not sources:
+            return None
+
+        all_vel = torch.cat([v for _, v in sources], dim=0).to(device=self._device, dtype=torch.float32)
+        source_label = sources[0][0] if len(sources) == 1 else "merged"
+        return {"linear": all_vel[:, :3], "angular": all_vel[:, 3:6], "source": source_label}
 
     def get_contacts(self) -> dict[str, Any] | None:
         """Return contact data for the OVPhysX provider.

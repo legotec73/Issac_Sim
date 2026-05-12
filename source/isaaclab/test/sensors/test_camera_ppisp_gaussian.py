@@ -44,6 +44,7 @@ import pytest
 import torch
 from generate_synthetic_gaussian_asset import (
     assert_ppisp_invariants,
+    assert_ppisp_lifts_exposure,
     make_aggressive_ppisp_cfg,
     make_synthetic_gaussian_usd,
 )
@@ -125,9 +126,9 @@ def _render_scene(
     renderer_cfg: RendererCfg,
     device: str,
     num_tiles: int = 1,
-) -> torch.Tensor:
+) -> dict[str, torch.Tensor]:
     """Render the synthetic gaussian asset ``num_tiles`` times through the wrapper
-    PPISP and return a ``[num_tiles, H, W, 4]`` tensor."""
+    PPISP and return a dict with the ``rgb`` (LDR) and ``rgb_hdr`` (HDR) outputs."""
     ppisp_cfg = make_aggressive_ppisp_cfg()
     with _fresh_sim_with_asset(usd_path, device, num_tiles=num_tiles) as sim:
         cfg = CameraCfg(
@@ -135,7 +136,7 @@ def _render_scene(
             update_period=0.0,
             height=HEIGHT,
             width=WIDTH,
-            data_types=["rgb"],
+            data_types=["rgb", "rgb_hdr"],
             spawn=None,  # use the camera authored in the synthetic asset
             isp_cfg=ppisp_cfg,
             renderer_cfg=renderer_cfg,
@@ -145,9 +146,9 @@ def _render_scene(
         for _ in range(STABILISATION_STEPS):
             sim.step()
         camera.update(SIM_DT)
-        rgb = camera.data.output["rgb"].clone().detach().cpu().to(torch.float32)
+        outputs = {name: tensor.clone().detach().cpu().to(torch.float32) for name, tensor in camera.data.output.items()}
         del camera
-        return rgb
+        return outputs
 
 
 if not _RENDERER_CFG_PARAMS:
@@ -174,8 +175,9 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians(renderer_cfg_cls
     """
     with tempfile.TemporaryDirectory(prefix="isaaclab-synth-gauss-") as tmpdir:
         asset_path = make_synthetic_gaussian_usd(f"{tmpdir}/synthetic_gaussians.usda")
-        rgb = _render_scene(asset_path, renderer_cfg=renderer_cfg_cls(), device=device)
-    assert_ppisp_invariants(rgb[0], label="isaac_rtx")
+        output = _render_scene(asset_path, renderer_cfg=renderer_cfg_cls(), device=device)
+    assert_ppisp_invariants(output["rgb"][0], label="isaac_rtx")
+    assert_ppisp_lifts_exposure(output["rgb_hdr"][0], output["rgb"][0], label="isaac_rtx")
 
 
 @pytest.mark.parametrize("device", ["cuda:0"])
@@ -192,16 +194,19 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_multitile(render
     """
     with tempfile.TemporaryDirectory(prefix="isaaclab-synth-gauss-") as tmpdir:
         asset_path = make_synthetic_gaussian_usd(f"{tmpdir}/synthetic_gaussians.usda")
-        rgb = _render_scene(
+        output = _render_scene(
             asset_path,
             renderer_cfg=renderer_cfg_cls(),
             device=device,
             num_tiles=MULTI_TILE_COUNT,
         )
 
+    rgb = output["rgb"]
+    rgb_hdr = output["rgb_hdr"]
     assert rgb.shape[0] == MULTI_TILE_COUNT, (
         f"Expected {MULTI_TILE_COUNT} tiles, got shape={tuple(rgb.shape)}. "
         f"Check that the camera regex {SCENE_CAMERA_REGEX} resolves to all replicated scene cameras."
     )
     for i in range(MULTI_TILE_COUNT):
         assert_ppisp_invariants(rgb[i], label=f"isaac_rtx tile {i}")
+        assert_ppisp_lifts_exposure(rgb_hdr[i], rgb[i], label=f"isaac_rtx tile {i}")

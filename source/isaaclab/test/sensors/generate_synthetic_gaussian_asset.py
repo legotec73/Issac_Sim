@@ -344,6 +344,60 @@ def assert_ppisp_invariants(
     assert rgb_tile.min().item() >= 0.0, f"{prefix}output underflow: min={rgb_tile.min().item():.1f}"
 
 
+def assert_ppisp_lifts_exposure(
+    hdr_tile: torch.Tensor,
+    rgb_tile: torch.Tensor,
+    *,
+    patch: int = 16,
+    min_ratio: float = 1.5,
+    hdr_center_max: float = 4.0,
+    label: str = "",
+) -> None:
+    """Assert PPISP visibly lifts the center patch above the renderer's raw HDR.
+
+    Compares the center-patch mean of the renderer's HDR AOV (``hdr_tile``,
+    pre-PPISP) to the center-patch mean of the LDR output (``rgb_tile``,
+    post-PPISP, normalised to ``[0, 1]``). For the aggressive cfg
+    (``exposureOffset=+2`` ≈ ×4 linear) the ratio should sit well above 1
+    even after CRF compression. Localises failures:
+
+    * **Renderer HDR too dark** — caught by the lower bound; suggests the
+      renderer is not producing the HDR AOV at all.
+    * **Renderer HDR over-exposed** — caught by the upper bound; suggests
+      a per-backend HDR-magnitude calibration drift independent of PPISP.
+    * **PPISP didn't lift** — caught by the ratio assertion; suggests the
+      pipeline isn't running or is configured to identity.
+
+    Args:
+        hdr_tile: ``[H, W, 3]`` float HDR tile (from ``output["rgb_hdr"]``).
+        rgb_tile: ``[H, W, C>=3]`` uint8-range float LDR tile (from ``output["rgb"]``).
+        patch: Center-patch window size in pixels.
+        min_ratio: Minimum ratio of (LDR / 255) to HDR at the center patch.
+        hdr_center_max: Upper bound on the raw HDR center mean; flags renderer-side overexposure.
+        label: Included in every assertion message so the caller can identify
+            which renderer / tile failed.
+    """
+    prefix = f"[{label}] " if label else ""
+    h, w = rgb_tile.shape[:2]
+    cy, cx = h // 2 - patch // 2, w // 2 - patch // 2
+
+    hdr_center = hdr_tile[cy : cy + patch, cx : cx + patch, :3].float().mean().item()
+    ldr_center_norm = rgb_tile[cy : cy + patch, cx : cx + patch, :3].float().mean().item() / 255.0
+
+    assert hdr_center > 1.0e-2, (
+        f"{prefix}HDR center too dark (mean={hdr_center:.4f}) — renderer not producing the HDR AOV?"
+    )
+    assert hdr_center < hdr_center_max, (
+        f"{prefix}HDR center too bright (mean={hdr_center:.4f} >= {hdr_center_max}) — "
+        f"renderer is over-exposed before PPISP runs."
+    )
+    ratio = ldr_center_norm / max(hdr_center, 1.0e-6)
+    assert ratio > min_ratio, (
+        f"{prefix}PPISP didn't lift exposure as expected: LDR/HDR center ratio = {ratio:.3f} "
+        f"(expected > {min_ratio}; hdr={hdr_center:.4f}, ldr_norm={ldr_center_norm:.4f})"
+    )
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # InteractiveScene helpers shared by the Newton- and OVRTX-backed gaussian
 # tests. The Isaac-RTX gaussian test uses a different setup (standalone
@@ -447,22 +501,22 @@ def render_synthetic_gaussian_scene(
     width: int = 128,
     sim_dt: float = 1.0 / 60.0,
     stabilisation_steps: int = 5,
-) -> torch.Tensor:
+) -> dict[str, torch.Tensor]:
     """Render the synthesised gaussian asset with the aggressive wrapper ISP.
 
     Builds an :class:`~isaaclab.scene.InteractiveScene` via
     :func:`fresh_synthetic_gaussian_interactive_scene`, instantiates a
     :class:`~isaaclab.sensors.camera.Camera` whose prim path is
     :data:`SYNTHETIC_GAUSSIAN_CAMERA_REGEX` (one camera per env), drives the
-    sim for ``stabilisation_steps`` ticks, and returns the rgb output.
+    sim for ``stabilisation_steps`` ticks, and returns every requested output.
 
     Args:
         usd_path: Path to the synthesised gaussian USD asset.
         sim_cfg: Caller-provided simulation cfg (carries the physics backend).
         renderer_cfg: Renderer cfg (typically ``NewtonWarpRendererCfg`` or ``OVRTXRendererCfg``).
         data_types: List passed through to :attr:`~isaaclab.sensors.camera.CameraCfg.data_types`.
-            ``ovrtx`` in kit-less mode requires ``"rgb_hdr"`` explicitly here so the
-            ``HdrColor`` AOV is authored (no Replicator AnnotatorRegistry to auto-add it).
+            Include ``"rgb_hdr"`` here when callers need access to the renderer's HDR AOV
+            (e.g. for :func:`assert_ppisp_lifts_exposure`).
         num_envs: Number of tiled envs.
         height: Render height [pixels].
         width: Render width [pixels].
@@ -470,7 +524,9 @@ def render_synthetic_gaussian_scene(
         stabilisation_steps: Sim steps to run before reading the final frame.
 
     Returns:
-        A ``[num_envs, height, width, 4]`` float32 tensor of LDR rgba values.
+        A dict mapping every key present in ``camera.data.output`` to a
+        ``[num_envs, height, width, channels]`` float32 CPU tensor (uint8 LDR
+        buffers are cast to float for downstream arithmetic).
     """
     isp_cfg = make_aggressive_ppisp_cfg()
     with fresh_synthetic_gaussian_interactive_scene(usd_path, sim_cfg, num_envs=num_envs) as sim:
@@ -489,6 +545,6 @@ def render_synthetic_gaussian_scene(
         for _ in range(stabilisation_steps):
             sim.step()
         camera.update(sim_dt)
-        rgb = camera.data.output["rgb"].clone().detach().cpu().to(torch.float32)
+        outputs = {name: tensor.clone().detach().cpu().to(torch.float32) for name, tensor in camera.data.output.items()}
         del camera
-        return rgb
+        return outputs

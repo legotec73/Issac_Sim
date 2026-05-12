@@ -47,6 +47,7 @@ import pytest
 from generate_synthetic_gaussian_asset import (
     SYNTHETIC_GAUSSIAN_CAMERA_REGEX,
     assert_ppisp_invariants,
+    assert_ppisp_lifts_exposure,
     make_synthetic_gaussian_usd,
     render_synthetic_gaussian_scene,
 )
@@ -91,14 +92,15 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_ovrtx(device):
     """
     with tempfile.TemporaryDirectory(prefix="isaaclab-synth-gauss-") as tmpdir:
         asset_path = make_synthetic_gaussian_usd(f"{tmpdir}/synthetic_gaussians.usda")
-        rgb = render_synthetic_gaussian_scene(
+        output = render_synthetic_gaussian_scene(
             asset_path,
             sim_cfg=_ovrtx_sim_cfg(device),
             renderer_cfg=OVRTXRendererCfg(),
             data_types=["rgb", "rgb_hdr"],
             sim_dt=SIM_DT,
         )
-    assert_ppisp_invariants(rgb[0], label="ovrtx")
+    assert_ppisp_invariants(output["rgb"][0], label="ovrtx")
+    assert_ppisp_lifts_exposure(output["rgb_hdr"][0], output["rgb"][0], label="ovrtx")
 
 
 @pytest.mark.parametrize("device", ["cuda:0"])
@@ -114,7 +116,7 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_ovrtx_multitile(
     """
     with tempfile.TemporaryDirectory(prefix="isaaclab-synth-gauss-") as tmpdir:
         asset_path = make_synthetic_gaussian_usd(f"{tmpdir}/synthetic_gaussians.usda")
-        rgb = render_synthetic_gaussian_scene(
+        output = render_synthetic_gaussian_scene(
             asset_path,
             sim_cfg=_ovrtx_sim_cfg(device),
             renderer_cfg=OVRTXRendererCfg(),
@@ -123,9 +125,12 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_ovrtx_multitile(
             sim_dt=SIM_DT,
         )
 
+    rgb = output["rgb"]
+    rgb_hdr = output["rgb_hdr"]
     assert rgb.shape[0] == MULTI_TILE_COUNT, (
         f"Expected {MULTI_TILE_COUNT} tiles, got shape={tuple(rgb.shape)}. "
         f"Check that the camera regex {SYNTHETIC_GAUSSIAN_CAMERA_REGEX} resolves to one camera per env."
     )
     for i in range(MULTI_TILE_COUNT):
         assert_ppisp_invariants(rgb[i], label=f"ovrtx tile {i}")
+        assert_ppisp_lifts_exposure(rgb_hdr[i], rgb[i], label=f"ovrtx tile {i}")

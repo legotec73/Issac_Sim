@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
+from isaaclab_ppisp import PpispCfg, normalize_ppisp_cfg
 
 from pxr import Gf, Sdf, Usd, UsdGeom
 
@@ -31,7 +32,6 @@ import isaaclab.sim as sim_utils
 from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.sensors.camera import Camera, CameraCfg
-from isaaclab.sensors.camera.camera_ppisp import CameraPPISPCfg, normalize_camera_ppisp_cfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
 
@@ -227,8 +227,8 @@ _AGGRESSIVE_VIGNETTING_ALPHA1 = -1.5
 _AGGRESSIVE_EXPOSURE_OFFSET = 2.0
 
 
-def make_aggressive_ppisp_cfg() -> CameraPPISPCfg:
-    """Return a :class:`CameraPPISPCfg` with every PPISP feature engaged enough
+def make_aggressive_ppisp_cfg() -> PpispCfg:
+    """Return a :class:`~isaaclab_ppisp.PpispCfg` with every PPISP feature engaged enough
     to be assertable in a downstream test.
 
     Each input is dialed past the "subtle correction" defaults so an integration
@@ -286,7 +286,7 @@ def make_aggressive_ppisp_cfg() -> CameraPPISPCfg:
         "crfGammaB": 0.40,
         "crfCenterB": 0.0,
     }
-    return normalize_camera_ppisp_cfg(CameraPPISPCfg(inputs=inputs))
+    return normalize_ppisp_cfg(PpispCfg(inputs=inputs))
 
 
 def assert_ppisp_invariants(

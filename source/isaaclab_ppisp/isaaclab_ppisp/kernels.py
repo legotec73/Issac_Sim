@@ -3,14 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Warp kernels for IsaacLab-side PPISP post-processing."""
+"""Warp kernels for PPISP post-processing."""
 
 from __future__ import annotations
 
 import torch
 import warp as wp
 
-from .camera_ppisp import CameraPPISPCfg
+from .cfg import PpispCfg
 
 wp.init()
 
@@ -247,7 +247,7 @@ def _apply_ppisp_kernel(
     out_rgba[camera_id, height_id, width_id, 3] = wp.uint8(255)
 
 
-def apply_ppisp_to_rgba(hdr_color: torch.Tensor, out_rgba: torch.Tensor, cfg: CameraPPISPCfg) -> None:
+def apply_ppisp_to_rgba(hdr_color: torch.Tensor, out_rgba: torch.Tensor, cfg: PpispCfg) -> None:
     """Apply PPISP to ``hdr_color`` and write LDR RGBA into ``out_rgba``."""
     if not hdr_color.is_contiguous():
         raise ValueError("Camera PPISP HDR input tensor must be contiguous.")

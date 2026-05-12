@@ -3,17 +3,12 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Tests for camera PPISP USD parsing helpers."""
+"""Tests for PPISP USD parsing helpers."""
 
 import pytest
+from isaaclab_ppisp import PpispCfg, normalize_ppisp_cfg, ppisp_cfg_from_usd_shader
 
 from pxr import Gf, Sdf, Usd, UsdShade
-
-from isaaclab.sensors.camera.camera_ppisp import (
-    CameraPPISPCfg,
-    camera_ppisp_cfg_from_usd_shader,
-    normalize_camera_ppisp_cfg,
-)
 
 
 def test_ppisp_shader_import_uses_first_time_sample():
@@ -29,33 +24,33 @@ def test_ppisp_shader_import_uses_first_time_sample():
     color.Set(Gf.Vec2f(0.0, 0.0))
     color.Set(Gf.Vec2f(0.1, 0.2), 5.0)
 
-    cfg = camera_ppisp_cfg_from_usd_shader(shader)
+    cfg = ppisp_cfg_from_usd_shader(shader)
 
     assert cfg.inputs["exposureOffset"] == 2.0
     assert cfg.inputs["colorLatentBlue"] == pytest.approx((0.1, 0.2))
 
 
-def test_normalize_camera_ppisp_cfg_imports_shader_prim_path_from_stage():
+def test_normalize_ppisp_cfg_imports_shader_prim_path_from_stage():
     stage = Usd.Stage.CreateInMemory()
     shader = UsdShade.Shader.Define(stage, "/Render/RenderProduct/PPISP")
     shader.CreateInput("exposureOffset", Sdf.ValueTypeNames.Float).Set(1.5)
     shader.CreateInput("colorLatentRed", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(0.25, -0.5))
 
-    cfg = normalize_camera_ppisp_cfg(CameraPPISPCfg(shader_prim_path="/Render/RenderProduct/PPISP"), stage=stage)
+    cfg = normalize_ppisp_cfg(PpispCfg(shader_prim_path="/Render/RenderProduct/PPISP"), stage=stage)
 
     assert cfg.shader_prim_path == "/Render/RenderProduct/PPISP"
     assert cfg.inputs["exposureOffset"] == 1.5
     assert cfg.inputs["colorLatentRed"] == pytest.approx((0.25, -0.5))
 
 
-def test_normalize_camera_ppisp_cfg_applies_explicit_overrides_after_shader_import():
+def test_normalize_ppisp_cfg_applies_explicit_overrides_after_shader_import():
     stage = Usd.Stage.CreateInMemory()
     shader = UsdShade.Shader.Define(stage, "/Render/RenderProduct/PPISP")
     shader.CreateInput("exposureOffset", Sdf.ValueTypeNames.Float).Set(1.5)
     shader.CreateInput("colorLatentRed", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(0.25, -0.5))
 
-    cfg = normalize_camera_ppisp_cfg(
-        CameraPPISPCfg(
+    cfg = normalize_ppisp_cfg(
+        PpispCfg(
             shader_prim_path="/Render/RenderProduct/PPISP",
             inputs={"exposureOffset": 2.0},
         ),

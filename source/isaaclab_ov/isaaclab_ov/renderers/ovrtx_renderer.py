@@ -39,6 +39,7 @@ import isaaclab.utils.warp  # noqa: F401  # initializes Warp runtime
 os.environ["OVRTX_SKIP_USD_CHECK"] = "1"
 
 import ovrtx
+from isaaclab_ppisp import PpispPipeline
 from ovrtx import Device, PrimMode, Renderer, RendererConfig, Semantic
 from packaging.version import Version
 
@@ -121,6 +122,16 @@ class OVRTXRenderData:
         self.num_cols = math.ceil(math.sqrt(self.num_envs))
         self.num_rows = math.ceil(self.num_envs / self.num_cols)
         self.warp_buffers: dict[str, wp.array] = {}
+        self.output_data: dict[str, torch.Tensor] | None = None
+        """Caller-owned torch output tensors; kept for the PPISP dispatch (which needs torch refs)."""
+        self.ppisp_pipeline: PpispPipeline | None = (
+            PpispPipeline(spec.cfg.isp_cfg) if spec.cfg.isp_cfg is not None else None
+        )
+        """Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
+        ``isp_cfg`` is already fully normalised by the time it reaches here (Camera does it)."""
+        self.hdr_scratch_torch: torch.Tensor | None = None
+        """Internal HDR scratch torch tensor allocated when PPISP is composed but
+        the user did not request ``"rgb_hdr"`` in ``data_types``."""
 
 
 class OVRTXRenderer(BaseRenderer):
@@ -177,14 +188,18 @@ class OVRTXRenderer(BaseRenderer):
         logger.info("OVRTX renderer created successfully")
 
     def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
-        """Apply OVRTX-specific USD overrides on the resolved camera prims.
+        """Resolve the camera's PPISP cfg and apply OVRTX-specific USD overrides.
 
-        When a wrapper-side ISP is configured, pins ``exposure:*`` to neutral
-        and applies ``OmniRtxCameraExposureAPI_1`` so the RTX exposure model
-        OVRTX embeds does not compound on top of the ISP. Without an ISP, the
-        camera prim's authored exposure is left alone. Delegates to
-        :func:`~isaaclab_ov.renderers.ovrtx_renderer_isp.apply_isp_camera_overrides`.
+        First resolves ``spec.cfg.isp_cfg`` (sentinel discovery + normalization)
+        via :func:`isaaclab_ppisp.resolve_and_normalize` so :mod:`isaaclab` does
+        not need to know about PPISP. Then, when an ISP is configured, pins
+        ``exposure:*`` to neutral and applies ``OmniRtxCameraExposureAPI_1`` so
+        the RTX exposure model OVRTX embeds does not compound on top of the
+        ISP. Without an ISP, the camera prim's authored exposure is left alone.
         """
+        from isaaclab_ppisp import resolve_and_normalize
+
+        spec.cfg.isp_cfg = resolve_and_normalize(spec.cfg.isp_cfg, stage, spec.camera_prim_paths[0])
         if spec.cfg.isp_cfg is None:
             return
         from .ovrtx_renderer_isp import apply_isp_camera_overrides
@@ -408,6 +423,7 @@ class OVRTXRenderer(BaseRenderer):
 
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`.
         """
+        render_data.output_data = output_data
         render_data.warp_buffers = {}
         for name, tensor in output_data.items():
             if not tensor.is_contiguous():
@@ -428,6 +444,26 @@ class OVRTXRenderer(BaseRenderer):
                 ptr=torch_array.ptr,
                 dtype=wp_dtype,
                 shape=tuple(tensor.shape),
+                device=torch_array.device,
+                copy=False,
+            )
+        # When PPISP is composed but the user did not request the raw HDR AOV,
+        # allocate an internal HDR scratch tensor for the HdrColor extractor to
+        # write into. We also register it as a warp buffer under "rgb_hdr" so
+        # the existing ``_extract_hdr_color_tiles`` path finds a destination.
+        if render_data.ppisp_pipeline is not None and "rgb_hdr" not in render_data.warp_buffers:
+            hdr_spec = self.supported_output_types()[RenderBufferKind.RGB_HDR]
+            scratch_torch = torch.zeros(
+                (render_data.num_envs, render_data.height, render_data.width, hdr_spec.channels),
+                dtype=hdr_spec.dtype,
+                device=next(iter(output_data.values())).device,
+            ).contiguous()
+            render_data.hdr_scratch_torch = scratch_torch
+            torch_array = wp.from_torch(scratch_torch)
+            render_data.warp_buffers["rgb_hdr"] = wp.array(
+                ptr=torch_array.ptr,
+                dtype=wp.float32,
+                shape=tuple(scratch_torch.shape),
                 device=torch_array.device,
                 copy=False,
             )
@@ -676,6 +712,13 @@ class OVRTXRenderer(BaseRenderer):
                     products[product_path].frames[0],
                     render_data.warp_buffers,
                 )
+
+            # Post-render PPISP: HDR scene-linear → LDR RGBA. The camera enforces
+            # that ``rgba`` (or ``rgb`` aliasing into it) is present when an ISP
+            # is configured, so writing to ``output_data["rgba"]`` is safe.
+            if render_data.ppisp_pipeline is not None and render_data.output_data is not None:
+                hdr_source = render_data.output_data.get("rgb_hdr", render_data.hdr_scratch_torch)
+                render_data.ppisp_pipeline.apply(hdr_source, render_data.output_data["rgba"])
         except Exception as e:
             logger.warning("OVRTX rendering failed: %s", e, exc_info=True)
 

@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Camera PPISP configuration and USD/SPG parsing helpers.
+"""PPISP configuration and USD/shader parsing helpers.
 
 The implementation follows the physically plausible ISP model described in
 https://arxiv.org/abs/2601.18336.
@@ -16,10 +16,10 @@ from typing import Any
 
 from isaaclab.utils import configclass
 
-CAMERA_PPISP_SHADER_NAME = "PPISP"
+PPISP_SHADER_NAME = "PPISP"
 """Conventional prim name for a PPISP shader child under a ``RenderProduct``."""
 
-CAMERA_PPISP_FLOAT2_INPUTS = {
+PPISP_FLOAT2_INPUTS = {
     "vignettingCenterR",
     "vignettingCenterG",
     "vignettingCenterB",
@@ -29,7 +29,7 @@ CAMERA_PPISP_FLOAT2_INPUTS = {
     "colorLatentNeutral",
 }
 
-CAMERA_PPISP_DEFAULT_INPUTS: dict[str, float | tuple[float, float]] = {
+PPISP_DEFAULT_INPUTS: dict[str, float | tuple[float, float]] = {
     "responsivity": 1.0,
     "exposureOffset": 0.0,
     "vignettingCenterR": (0.0, 0.0),
@@ -63,13 +63,13 @@ CAMERA_PPISP_DEFAULT_INPUTS: dict[str, float | tuple[float, float]] = {
 }
 
 
-def default_camera_ppisp_inputs() -> dict[str, float | tuple[float, float]]:
+def default_ppisp_inputs() -> dict[str, float | tuple[float, float]]:
     """Return a copy of the PPISP identity/default input dictionary."""
-    return dict(CAMERA_PPISP_DEFAULT_INPUTS)
+    return dict(PPISP_DEFAULT_INPUTS)
 
 
 @configclass
-class CameraPPISPCfg:
+class PpispCfg:
     """Configuration for PPISP post-processing.
 
     PPISP inputs are static in IsaacLab. If imported from animated USD shader inputs,
@@ -79,14 +79,14 @@ class CameraPPISPCfg:
     shader_prim_path: str | None = None
     """Optional source USD shader prim path used to populate :attr:`inputs`."""
 
-    inputs: dict[str, float | tuple[float, float]] = field(default_factory=default_camera_ppisp_inputs)
+    inputs: dict[str, float | tuple[float, float]] = field(default_factory=default_ppisp_inputs)
     """Flat PPISP shader input values keyed by USD input name.
 
     Coordinate conventions for spatial inputs:
 
     * ``vignettingCenter{R,G,B}`` is a 2D offset in UV space normalised by
       ``max(width, height)`` with the image center at ``(0.0, 0.0)``. The
-      :data:`CAMERA_PPISP_DEFAULT_INPUTS` defaults place every channel's
+      :data:`PPISP_DEFAULT_INPUTS` defaults place every channel's
       optical center at the image center.
     * Radial vignetting coefficients ``vignettingAlpha{1,2,3}{R,G,B}`` are
       polynomial coefficients in the same normalised radius, applied as
@@ -95,11 +95,11 @@ class CameraPPISPCfg:
     """
 
 
-def normalize_camera_ppisp_cfg(
-    ppisp_cfg: CameraPPISPCfg | None,
+def normalize_ppisp_cfg(
+    ppisp_cfg: PpispCfg | None,
     stage: Any | None = None,
-) -> CameraPPISPCfg | None:
-    """Normalise a :class:`CameraPPISPCfg` for downstream consumption.
+) -> PpispCfg | None:
+    """Normalise a :class:`PpispCfg` for downstream consumption.
 
     * If ``ppisp_cfg`` is ``None``, returns ``None``.
     * If ``ppisp_cfg.shader_prim_path`` is set and ``stage`` is supplied,
@@ -109,7 +109,7 @@ def normalize_camera_ppisp_cfg(
     """
     if ppisp_cfg is None:
         return None
-    if not isinstance(ppisp_cfg, CameraPPISPCfg):
+    if not isinstance(ppisp_cfg, PpispCfg):
         raise TypeError(f"Unsupported PPISP configuration type: {type(ppisp_cfg)!r}")
     input_overrides = dict(ppisp_cfg.inputs)
     if ppisp_cfg.shader_prim_path and stage is not None:
@@ -118,13 +118,13 @@ def normalize_camera_ppisp_cfg(
     return ppisp_cfg
 
 
-def camera_ppisp_cfg_from_usd_shader(shader: Any) -> CameraPPISPCfg:
-    """Create :class:`CameraPPISPCfg` from a ``UsdShade.Shader`` prim.
+def ppisp_cfg_from_usd_shader(shader: Any) -> PpispCfg:
+    """Create :class:`PpispCfg` from a ``UsdShade.Shader`` prim.
 
     Animated inputs are collapsed to their first authored time sample.
     """
-    cfg = CameraPPISPCfg(shader_prim_path=str(shader.GetPath()))
-    values = default_camera_ppisp_inputs()
+    cfg = PpispCfg(shader_prim_path=str(shader.GetPath()))
+    values = default_ppisp_inputs()
     for input_name in values:
         shader_input = shader.GetInput(input_name)
         if not shader_input:
@@ -137,18 +137,18 @@ def camera_ppisp_cfg_from_usd_shader(shader: Any) -> CameraPPISPCfg:
     return cfg
 
 
-def camera_ppisp_cfg_from_usd_stage(stage: Any, shader_prim_path: str) -> CameraPPISPCfg:
-    """Create :class:`CameraPPISPCfg` from a shader prim path in a USD stage."""
+def ppisp_cfg_from_usd_stage(stage: Any, shader_prim_path: str) -> PpispCfg:
+    """Create :class:`PpispCfg` from a shader prim path in a USD stage."""
     from pxr import UsdShade
 
     shader = UsdShade.Shader(stage.GetPrimAtPath(shader_prim_path))
     if not shader:
         raise ValueError(f"PPISP shader prim not found at path: {shader_prim_path}")
-    return camera_ppisp_cfg_from_usd_shader(shader)
+    return ppisp_cfg_from_usd_shader(shader)
 
 
 def _normalized_inputs(inputs: dict[str, Any]) -> dict[str, float | tuple[float, float]]:
-    values = default_camera_ppisp_inputs()
+    values = default_ppisp_inputs()
     for input_name, value in inputs.items():
         if input_name not in values:
             raise ValueError(f"Unknown PPISP input: {input_name}")
@@ -157,12 +157,12 @@ def _normalized_inputs(inputs: dict[str, Any]) -> dict[str, float | tuple[float,
 
 
 def _merge_shader_inputs_with_cfg(
-    ppisp_cfg: CameraPPISPCfg,
+    ppisp_cfg: PpispCfg,
     stage: Any,
     input_overrides: dict[str, Any],
-) -> CameraPPISPCfg:
-    parsed_cfg = camera_ppisp_cfg_from_usd_stage(stage, ppisp_cfg.shader_prim_path)
-    if input_overrides != CAMERA_PPISP_DEFAULT_INPUTS:
+) -> PpispCfg:
+    parsed_cfg = ppisp_cfg_from_usd_stage(stage, ppisp_cfg.shader_prim_path)
+    if input_overrides != PPISP_DEFAULT_INPUTS:
         parsed_cfg.inputs.update(_normalized_input_overrides(input_overrides))
     return parsed_cfg
 
@@ -170,14 +170,14 @@ def _merge_shader_inputs_with_cfg(
 def _normalized_input_overrides(inputs: dict[str, Any]) -> dict[str, float | tuple[float, float]]:
     values = {}
     for input_name, value in inputs.items():
-        if input_name not in CAMERA_PPISP_DEFAULT_INPUTS:
+        if input_name not in PPISP_DEFAULT_INPUTS:
             raise ValueError(f"Unknown PPISP input: {input_name}")
         values[input_name] = _normalize_input_value(input_name, value)
     return values
 
 
 def _normalize_input_value(input_name: str, value: Any) -> float | tuple[float, float]:
-    if input_name in CAMERA_PPISP_FLOAT2_INPUTS:
+    if input_name in PPISP_FLOAT2_INPUTS:
         if len(value) != 2:
             raise ValueError(f"PPISP input '{input_name}' expects two values.")
         return (float(value[0]), float(value[1]))
@@ -191,13 +191,55 @@ def _read_first_authored_value(attr: Any) -> Any:
     return attr.Get()
 
 
-def auto_camera_ppisp_cfg(stage: Any, camera_prim_path: str) -> CameraPPISPCfg | None:
+def resolve_and_normalize(isp_cfg: Any, stage: Any, camera_prim_path: str) -> PpispCfg | None:
+    """Resolve a camera's ``isp_cfg`` to a fully-normalised :class:`PpispCfg` or ``None``.
+
+    Handles all three legal forms of :attr:`~isaaclab.sensors.camera.CameraCfg.isp_cfg`:
+
+    * ``None`` → returns ``None``.
+    * :class:`~isaaclab.sensors.camera.CameraISPMode` sentinel — walks the stage
+      via :func:`auto_camera_ppisp_cfg` (and :func:`auto_any_ppisp_cfg` for
+      ``AUTO_ANY``) to discover a PPISP shader. Returns the parsed +
+      normalised :class:`PpispCfg`, or ``None`` if no shader matched.
+    * Concrete :class:`PpispCfg` — normalises in place (validates input keys,
+      fills defaults, and merges shader-authored values when ``shader_prim_path``
+      is set).
+
+    This is the single entry point renderer backends call inside their
+    ``prepare_cameras`` hook so :mod:`isaaclab.sensors.camera` does not need
+    to know about PPISP types at all.
+
+    Args:
+        isp_cfg: The camera's :attr:`isp_cfg` value (``None``, ``CameraISPMode``, or :class:`PpispCfg`).
+        stage: USD stage used for sentinel discovery and shader-path resolution.
+        camera_prim_path: Absolute camera prim path (target of the ``camera`` relationship
+            for the camera-bound discovery phase).
+
+    Returns:
+        A fully-normalised :class:`PpispCfg`, or ``None`` if the camera has no ISP.
+    """
+    # Local import avoids a top-of-module dep on isaaclab.sensors.
+    from isaaclab.sensors.camera.camera_isp import CameraISPMode
+
+    if isp_cfg is None:
+        return None
+    if isinstance(isp_cfg, CameraISPMode):
+        resolved = auto_camera_ppisp_cfg(stage, camera_prim_path)
+        if resolved is None and isp_cfg == CameraISPMode.AUTO_ANY:
+            resolved = auto_any_ppisp_cfg(stage)
+        if resolved is None:
+            return None
+        return normalize_ppisp_cfg(resolved, stage=stage)
+    return normalize_ppisp_cfg(isp_cfg, stage=stage)
+
+
+def auto_camera_ppisp_cfg(stage: Any, camera_prim_path: str) -> PpispCfg | None:
     """Find the first PPISP shader on ``stage`` bound to ``camera_prim_path``.
 
     Walks ``stage`` looking for the first ``RenderProduct`` whose ``camera``
     relationship targets ``camera_prim_path``. If that ``RenderProduct`` has a
-    child shader at ``<render_product>/<CAMERA_PPISP_SHADER_NAME>``, parses
-    and returns the corresponding :class:`CameraPPISPCfg`. Returns ``None`` if
+    child shader at ``<render_product>/<PPISP_SHADER_NAME>``, parses
+    and returns the corresponding :class:`PpispCfg`. Returns ``None`` if
     no matching ``RenderProduct`` is found, or if it has no PPISP shader child.
 
     Args:
@@ -206,7 +248,7 @@ def auto_camera_ppisp_cfg(stage: Any, camera_prim_path: str) -> CameraPPISPCfg |
             ``camera`` relationship must target.
 
     Returns:
-        Parsed :class:`CameraPPISPCfg` if a matching shader was found, else ``None``.
+        Parsed :class:`PpispCfg` if a matching shader was found, else ``None``.
     """
     from pxr import Sdf, UsdShade
 
@@ -219,20 +261,20 @@ def auto_camera_ppisp_cfg(stage: Any, camera_prim_path: str) -> CameraPPISPCfg |
             continue
         if target_path not in camera_rel.GetTargets():
             continue
-        shader_path = prim.GetPath().AppendChild(CAMERA_PPISP_SHADER_NAME)
+        shader_path = prim.GetPath().AppendChild(PPISP_SHADER_NAME)
         shader_prim = stage.GetPrimAtPath(shader_path)
         if shader_prim and shader_prim.IsValid():
-            return camera_ppisp_cfg_from_usd_shader(UsdShade.Shader(shader_prim))
+            return ppisp_cfg_from_usd_shader(UsdShade.Shader(shader_prim))
         return None
     return None
 
 
-def auto_any_ppisp_cfg(stage: Any) -> CameraPPISPCfg | None:
+def auto_any_ppisp_cfg(stage: Any) -> PpispCfg | None:
     """Find the first PPISP shader anywhere on ``stage``, regardless of binding.
 
     Walks ``stage`` looking for the first prim named
-    :data:`CAMERA_PPISP_SHADER_NAME` that resolves to a valid
-    ``UsdShade.Shader``. Returns ``None`` if no such shader exists.
+    :data:`PPISP_SHADER_NAME` that resolves to a valid ``UsdShade.Shader``.
+    Returns ``None`` if no such shader exists.
 
     Used as a fallback when no ``RenderProduct`` binds a PPISP shader to a
     given camera but the scene still contains a PPISP configuration that
@@ -242,14 +284,14 @@ def auto_any_ppisp_cfg(stage: Any) -> CameraPPISPCfg | None:
         stage: USD stage to search.
 
     Returns:
-        Parsed :class:`CameraPPISPCfg` for the first matching shader, else ``None``.
+        Parsed :class:`PpispCfg` for the first matching shader, else ``None``.
     """
     from pxr import UsdShade
 
     for prim in stage.Traverse():
-        if prim.GetName() != CAMERA_PPISP_SHADER_NAME:
+        if prim.GetName() != PPISP_SHADER_NAME:
             continue
         shader = UsdShade.Shader(prim)
         if shader:
-            return camera_ppisp_cfg_from_usd_shader(shader)
+            return ppisp_cfg_from_usd_shader(shader)
     return None

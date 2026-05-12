@@ -144,7 +144,7 @@ def test_newton_warp_wraps_requested_rgb_hdr_output():
     from isaaclab_newton.renderers.newton_warp_renderer import RenderData
 
     fake_sensor = SimpleNamespace(model=SimpleNamespace(world_count=2, device="cpu"))
-    render_data = RenderData(fake_sensor, SimpleNamespace(cfg=SimpleNamespace(width=4, height=3)))
+    render_data = RenderData(fake_sensor, SimpleNamespace(cfg=SimpleNamespace(width=4, height=3, isp_cfg=None)))
     rgb_hdr = torch.zeros((2, 3, 4, 3), dtype=torch.float32)
 
     render_data.set_outputs({str(RenderBufferKind.RGB_HDR): rgb_hdr})

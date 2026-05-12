@@ -258,22 +258,23 @@ Configuration
 :attr:`~sensors.CameraCfg.isp_cfg` accepts three forms:
 
 * ``None`` — ISP disabled.
-* :class:`~sensors.CameraPPISPCfg` — explicit PPISP coefficients
-  (:attr:`~sensors.CameraPPISPCfg.inputs`), or
-  :attr:`~sensors.CameraPPISPCfg.shader_prim_path` to import them from a
+* :class:`~isaaclab_ppisp.PpispCfg` — explicit PPISP coefficients
+  (:attr:`~isaaclab_ppisp.PpispCfg.inputs`), or
+  :attr:`~isaaclab_ppisp.PpispCfg.shader_prim_path` to import them from a
   PPISP ``UsdShade.Shader`` already on the stage.
 * :class:`~sensors.CameraISPMode` — auto-discover an ISP shader on the
   stage (see below).
 
 .. code-block:: python
 
-   from isaaclab.sensors.camera import CameraCfg, CameraPPISPCfg, CameraISPMode
+   from isaaclab.sensors.camera import CameraCfg, CameraISPMode
+   from isaaclab_ppisp import PpispCfg
 
    # explicit coefficients
-   cfg = CameraCfg(..., isp_cfg=CameraPPISPCfg(inputs={"exposureOffset": 1.5}))
+   cfg = CameraCfg(..., isp_cfg=PpispCfg(inputs={"exposureOffset": 1.5}))
 
    # import coefficients from a USD shader path
-   cfg = CameraCfg(..., isp_cfg=CameraPPISPCfg(shader_prim_path="/World/Render/PPISP"))
+   cfg = CameraCfg(..., isp_cfg=PpispCfg(shader_prim_path="/World/Render/PPISP"))
 
    # auto-discover from the stage (default)
    cfg = CameraCfg(..., isp_cfg=CameraISPMode.AUTO_ANY)
@@ -290,7 +291,7 @@ once at camera construction:
 1. Walk the stage for a USD ``RenderProduct`` whose ``camera`` relationship
    targets the camera prim **and** that has a child ``UsdShade.Shader`` prim
    named ``PPISP``. If found, import its inputs as a
-   :class:`~sensors.CameraPPISPCfg`.
+   :class:`~isaaclab_ppisp.PpispCfg`.
 2. ``AUTO_ANY`` only: if step 1 finds nothing, fall back to the first
    ``UsdShade.Shader`` prim named ``PPISP`` anywhere on the stage.
 3. Otherwise the ISP stays disabled for this camera.
@@ -307,12 +308,13 @@ Renderer support
 ^^^^^^^^^^^^^^^^
 
 All three shipped backends advertise the HDR AOV
-(:attr:`~renderers.RenderBufferKind.RGB_HDR`): the Isaac RTX renderer via
-the Replicator ``HdrColor`` annotator, the OVRTX renderer via its HDR
-render var, the Newton Warp renderer via its native scene-linear color
-buffer. The ISP is allocated when :attr:`~sensors.CameraCfg.data_types`
-contains ``"rgb"`` or ``"rgba"``; the HDR AOV is allocated implicitly even
-when not in ``data_types``.
+(:attr:`~renderers.RenderBufferKind.RGB_HDR`) and compose the ISP pipeline
+internally: the Isaac RTX renderer sources HDR from the Replicator
+``HdrColor`` annotator, the OVRTX renderer from its HDR render var, the
+Newton Warp renderer from its native scene-linear color buffer. Each
+backend allocates its own HDR scratch buffer when the user did not request
+``"rgb_hdr"`` in :attr:`~sensors.CameraCfg.data_types`, and dispatches the
+PPISP kernel into ``rgb`` / ``rgba`` after every render tick.
 
 Known limitations
 ^^^^^^^^^^^^^^^^^

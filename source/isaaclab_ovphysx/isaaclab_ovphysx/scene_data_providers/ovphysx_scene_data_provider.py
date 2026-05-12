@@ -47,13 +47,15 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
     Supports:
 
-    * body poses via ovphysx ``TT.RIGID_BODY_POSE`` and ``TT.LINK_POSE`` bindings,
-      with :class:`~isaaclab.sim.views.FrameView` fallback for prims neither binding covers,
-    * body velocities via ``TT.RIGID_BODY_VELOCITY`` and ``TT.LINK_VELOCITY`` bindings,
+    * body poses via a single scene-wide ovphysx ``TT.RIGID_BODY_POSE`` binding
+      covering every body (free rigid bodies and articulation links both expose
+      ``UsdPhysics.RigidBodyAPI`` and are matched by the same binding), with
+      :class:`~isaaclab.sim.views.FrameView` fallback for prims without ``RigidBodyAPI``,
+    * body velocities via a single scene-wide ``TT.RIGID_BODY_VELOCITY`` binding,
     * camera poses via USD stage walk (same as :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`),
     * USD stage handle,
-    * Newton model/state (built locally from the scene's per-group :class:`~isaaclab.cloner.ClonePlan`
-      map when ``requires_newton_model`` is set).
+    * Newton model/state (built locally from the scene's :class:`~isaaclab.cloner.ClonePlan`
+      when ``requires_newton_model`` is set).
     """
 
     # ---- Init -----------------------------------------------------------------------------
@@ -85,10 +87,11 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         self._rigid_body_paths: list[str] = []
         self._rigid_body_view_paths: list[str] = []
 
-        # Binding state (populated in later tasks).
+        # Binding state — populated lazily by ``_setup_scene_bindings``. Each
+        # entry on ``_rigid_bindings`` is a dict with keys
+        # ``{"pattern", "pose", "velocity", "pose_buf", "vel_buf", "view_key"}``.
         self._physx = None
-        self._bindings: dict[int, Any] = {}
-        self._articulation_link_bindings: list[Any] = []
+        self._rigid_bindings: list[dict[str, Any]] = []
         self._xform_views: dict[str, Any] = {}
         self._xform_view_failures: set[str] = set()
         self._view_order_tensors: dict[str, Any] = {}
@@ -242,8 +245,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             self._pose_buf_num_bodies = 0
             self._positions_buf = self._orientations_buf = self._covered_buf = self._xform_mask_buf = None
             # Reset binding state — rebuilt lazily on next setup call.
-            self._bindings.clear()
-            self._articulation_link_bindings.clear()
+            self._rigid_bindings.clear()
             self._view_order_tensors.clear()
             self._xform_views.clear()
             self._xform_view_failures.clear()
@@ -293,43 +295,20 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         wildcard = [p.replace("/World/envs/env_0", "/World/envs/env_*") for p in paths if "/World/envs/env_0" in p]
         return list(dict.fromkeys(wildcard)) if wildcard else list(paths)
 
-    def _classify_paths_by_articulation_root(self, paths: list[str]) -> tuple[list[str], dict[str, list[str]]]:
-        """Partition Newton body paths into free-rigid and per-articulation-root buckets.
-
-        Args:
-            paths: Newton body paths from the prebuilt model (env_0 representatives).
-
-        Returns:
-            Tuple of (free-rigid-body paths, mapping of articulation root path to link paths).
-        """
-        if self._stage is None:
-            return list(paths), {}
-        free_rigid: list[str] = []
-        per_root: dict[str, list[str]] = {}
-        for path in paths:
-            prim = self._stage.GetPrimAtPath(path)
-            if not prim.IsValid():
-                continue
-            # Walk parents looking for an articulation root.
-            root_path: str | None = None
-            cursor = prim
-            while cursor and cursor.IsValid():
-                if cursor.HasAPI(UsdPhysics.ArticulationRootAPI):
-                    root_path = cursor.GetPath().pathString
-                    break
-                parent = cursor.GetParent() if hasattr(cursor, "GetParent") else None
-                cursor = parent
-            if root_path is not None:
-                per_root.setdefault(root_path, []).append(path)
-            elif prim.HasAPI(UsdPhysics.RigidBodyAPI):
-                free_rigid.append(path)
-        return free_rigid, per_root
-
     def _setup_scene_bindings(self) -> None:
-        """Create ovphysx ``TensorBinding``s covering every body the Newton model exposes.
+        """Create ovphysx ``TensorBinding``s covering every rigid body the Newton model exposes.
 
-        - One ``TT.RIGID_BODY_POSE`` / ``TT.RIGID_BODY_VELOCITY`` binding for the free rigid bodies (wildcard pattern).
-        - One ``TT.LINK_POSE`` / ``TT.LINK_VELOCITY`` binding per articulation root.
+        The wheel's :meth:`PhysX.create_tensor_binding` accepts one glob-style pattern
+        per binding. We bucket the Newton body paths (after filtering to
+        ``UsdPhysics.RigidBodyAPI`` prims) by their env-wildcard form so each
+        distinct body-type gets one binding. For cartpole that's 2 bindings
+        (``cart`` + ``pole``), each covering all envs; for Allegro hand ~17.
+
+        Each entry on ``self._rigid_bindings`` holds the pose/velocity binding pair,
+        the pre-allocated warp read destinations, and a per-binding view-order key.
+        The view-order tensor maps Newton body indices into binding rows
+        (``-1`` for rows owned by other bindings); :meth:`_apply_rigid_binding`
+        merges all bindings into the shared pose buffer.
 
         No-op when the ovphysx ``PhysX`` instance is not yet available (warmup deferred).
         """
@@ -350,51 +329,57 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         if not paths:
             return
 
-        free_rigid, per_root = self._classify_paths_by_articulation_root(paths)
+        # Filter to prims with RigidBodyAPI: the Newton model exposes joints and
+        # articulation-root xforms in its body label list, but the wheel's
+        # RIGID_BODY_POSE pattern matcher only accepts ``UsdPhysics.RigidBodyAPI``
+        # prims. Mirrors :meth:`isaaclab_physx.scene_data_providers.PhysxSceneDataProvider._setup_rigid_body_view`.
+        rigid_paths: list[str] = []
+        if self._stage is not None:
+            for path in paths:
+                prim = self._stage.GetPrimAtPath(path)
+                if prim.IsValid() and prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                    rigid_paths.append(path)
+        if not rigid_paths:
+            self._warn_once(
+                "no-rigid-body-paths",
+                "[OvPhysxSceneDataProvider] No prims with UsdPhysics.RigidBodyAPI under Newton body paths.",
+            )
+            return
 
-        if free_rigid:
-            rigid_pattern = ",".join(self._wildcard_env_paths(free_rigid))
+        # Dedup per-body-type by env-wildcard form. For cartpole that produces
+        # ``["/World/envs/env_*/Robot/cart", "/World/envs/env_*/Robot/pole"]``.
+        patterns = self._wildcard_env_paths(rigid_paths)
+        for pattern in patterns:
             try:
-                self._bindings[TT.RIGID_BODY_POSE] = self._physx.create_tensor_binding(
-                    pattern=rigid_pattern, tensor_type=TT.RIGID_BODY_POSE
-                )
-                self._bindings[TT.RIGID_BODY_VELOCITY] = self._physx.create_tensor_binding(
-                    pattern=rigid_pattern, tensor_type=TT.RIGID_BODY_VELOCITY
-                )
-                self._cache_view_index_map(self._bindings[TT.RIGID_BODY_POSE], key="rigid_body_view")
+                pose_binding = self._physx.create_tensor_binding(pattern=pattern, tensor_type=TT.RIGID_BODY_POSE)
+                vel_binding = self._physx.create_tensor_binding(pattern=pattern, tensor_type=TT.RIGID_BODY_VELOCITY)
             except Exception as exc:
                 self._warn_once(
-                    "rigid-binding-create-failed",
-                    "[OvPhysxSceneDataProvider] Failed to create RIGID_BODY_* bindings: %s",
+                    f"rigid-binding-create-failed-{pattern}",
+                    "[OvPhysxSceneDataProvider] Failed to create RIGID_BODY_* bindings for %s: %s",
+                    pattern,
                     exc,
                 )
-
-        self._articulation_link_bindings = []
-        for root_path in per_root:
-            root_pattern = root_path.replace("/World/envs/env_0", "/World/envs/env_*")
-            try:
-                pose_binding = self._physx.create_tensor_binding(pattern=root_pattern, tensor_type=TT.LINK_POSE)
-                vel_binding = self._physx.create_tensor_binding(pattern=root_pattern, tensor_type=TT.LINK_VELOCITY)
-                self._articulation_link_bindings.append(
-                    {
-                        "root_path": root_path,
-                        "link_paths": per_root[root_path],
-                        "pose": pose_binding,
-                        "velocity": vel_binding,
-                    }
-                )
-                self._cache_view_index_map(pose_binding, key=f"articulation_view::{root_path}")
-            except Exception as exc:
+                continue
+            if pose_binding.shape[0] == 0:
                 self._warn_once(
-                    f"articulation-binding-create-failed-{root_path}",
-                    "[OvPhysxSceneDataProvider] Failed to create ARTICULATION_LINK_* bindings for %s: %s",
-                    root_path,
-                    exc,
+                    f"rigid-binding-empty-{pattern}",
+                    "[OvPhysxSceneDataProvider] Pattern %s matched 0 rigid bodies (binding skipped).",
+                    pattern,
                 )
-
-    def _get_binding(self, tensor_type: int):
-        """Return the cached scene-wide binding for ``tensor_type`` or ``None`` if unavailable."""
-        return self._bindings.get(tensor_type)
+                continue
+            view_key = f"rigid_view::{pattern}"
+            self._rigid_bindings.append(
+                {
+                    "pattern": pattern,
+                    "pose": pose_binding,
+                    "velocity": vel_binding,
+                    "pose_buf": wp.zeros(pose_binding.shape, dtype=wp.float32, device=self._device),
+                    "vel_buf": wp.zeros(vel_binding.shape, dtype=wp.float32, device=self._device),
+                    "view_key": view_key,
+                }
+            )
+            self._cache_view_index_map(pose_binding, key=view_key)
 
     def _split_env_relative_path(self, path: str) -> tuple[int | None, str]:
         """Extract ``(env_id, relative_path)`` from a prim path.
@@ -445,7 +430,11 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
     # ---- Pose read pipeline --------------------------------------------------------------
 
     def _apply_rigid_binding(self, positions, orientations, covered) -> int:
-        """Read free-rigid-body poses from ``TT.RIGID_BODY_POSE`` into the merge buffers.
+        """Read body poses from each per-pattern ``TT.RIGID_BODY_POSE`` binding.
+
+        Iterates :attr:`_rigid_bindings`, reads each binding's poses into its
+        pre-allocated warp buffer, and scatters rows into the shared merge
+        buffers via the per-binding view-order tensor.
 
         Args:
             positions: ``(num_bodies, 3)`` torch buffer to fill.
@@ -453,67 +442,22 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             covered: ``(num_bodies,)`` bool mask marking filled rows.
 
         Returns:
-            Number of rows filled.
-        """
-        from isaaclab_ovphysx import tensor_types as TT
-
-        binding = self._bindings.get(TT.RIGID_BODY_POSE)
-        if binding is None:
-            return 0
-        order_t = self._view_order_tensors.get("rigid_body_view")
-        if order_t is None:
-            return 0
-        try:
-            pose = wp.to_torch(binding.read())  # [N, 7]
-        except Exception as exc:
-            self._warn_once(
-                "rigid-binding-read-failed",
-                "[OvPhysxSceneDataProvider] RIGID_BODY_POSE read failed: %s",
-                exc,
-            )
-            return 0
-        pos = pose[:, :3].to(device=self._device, dtype=torch.float32)
-        quat = pose[:, 3:7].to(device=self._device, dtype=torch.float32)
-        uncovered = ~covered
-        if not uncovered.any():
-            return 0
-        newton_idx = uncovered.nonzero(as_tuple=True)[0]
-        view_idx = order_t[newton_idx]
-        mask = view_idx >= 0
-        if not mask.any():
-            return 0
-        sel_newton = newton_idx[mask]
-        sel_view = view_idx[mask]
-        positions[sel_newton] = pos[sel_view]
-        orientations[sel_newton] = quat[sel_view]
-        covered[sel_newton] = True
-        return int(sel_newton.numel())
-
-    def _apply_articulation_bindings(self, positions, orientations, covered) -> int:
-        """Read per-articulation link poses from ``TT.LINK_POSE`` bindings.
-
-        Args:
-            positions: ``(num_bodies, 3)`` torch buffer to fill.
-            orientations: ``(num_bodies, 4)`` torch buffer to fill (xyzw).
-            covered: ``(num_bodies,)`` bool mask marking filled rows.
-
-        Returns:
-            Number of rows filled across all articulations.
+            Total number of rows filled across all rigid-body bindings.
         """
         total = 0
-        for entry in self._articulation_link_bindings:
+        for entry in self._rigid_bindings:
             try:
-                pose = wp.to_torch(entry["pose"].read())  # [N, L, 7]
+                entry["pose"].read(entry["pose_buf"])
+                pose = wp.to_torch(entry["pose_buf"])  # [count, 7] on device
             except Exception as exc:
                 self._warn_once(
-                    f"articulation-binding-read-failed-{entry['root_path']}",
-                    "[OvPhysxSceneDataProvider] LINK_POSE read failed for %s: %s",
-                    entry["root_path"],
+                    f"rigid-binding-read-failed-{entry['pattern']}",
+                    "[OvPhysxSceneDataProvider] RIGID_BODY_POSE read failed for %s: %s",
+                    entry["pattern"],
                     exc,
                 )
                 continue
-            flat = pose.reshape(-1, 7).to(device=self._device, dtype=torch.float32)
-            order_t = self._view_order_tensors.get(f"articulation_view::{entry['root_path']}")
+            order_t = self._view_order_tensors.get(entry["view_key"])
             if order_t is None:
                 continue
             uncovered = ~covered
@@ -521,14 +465,13 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
                 continue
             newton_idx = uncovered.nonzero(as_tuple=True)[0]
             view_idx = order_t[newton_idx]
-            # Some entries in order_t are ``-1`` for body rows not owned by this binding.
             mask = view_idx >= 0
             if not mask.any():
                 continue
             sel_newton = newton_idx[mask]
             sel_view = view_idx[mask]
-            positions[sel_newton] = flat[sel_view, :3]
-            orientations[sel_newton] = flat[sel_view, 3:7]
+            positions[sel_newton] = pose[sel_view, :3]
+            orientations[sel_newton] = pose[sel_view, 3:7]
             covered[sel_newton] = True
             total += int(sel_newton.numel())
         return total
@@ -615,7 +558,6 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         xform_mask = self._xform_mask_buf
 
         rigid_count = self._apply_rigid_binding(positions, orientations, covered)
-        articulation_count = self._apply_articulation_bindings(positions, orientations, covered)
         xform_count = self._apply_xform_poses(positions, orientations, covered, xform_mask)
 
         if not covered.all():
@@ -627,12 +569,8 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             )
             return None
 
-        active = sum([rigid_count > 0, articulation_count > 0, xform_count > 0])
-        source = (
-            "merged"
-            if active > 1
-            else ("rigid_body" if rigid_count else ("articulation_links" if articulation_count else "xform_view"))
-        )
+        active = sum([rigid_count > 0, xform_count > 0])
+        source = "merged" if active > 1 else ("rigid_body" if rigid_count else "xform_view")
         return positions, orientations, source, xform_mask
 
     # ---- Public provider API (skeleton — most methods filled in by later tasks) -----------
@@ -649,7 +587,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         try:
             self._refresh_newton_model_if_needed()
             # Bindings may be deferred if the ovphysx runtime was not ready at __init__.
-            if not self._bindings and not self._articulation_link_bindings:
+            if not self._rigid_bindings:
                 self._setup_scene_bindings()
             result = self._read_poses_from_best_source()
             if result is None:
@@ -732,51 +670,35 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             return None
 
     def get_velocities(self) -> dict[str, Any] | None:
-        """Return linear/angular velocities aggregated across bindings.
+        """Return linear/angular velocities concatenated across per-pattern bindings.
 
-        Reads ``TT.RIGID_BODY_VELOCITY`` (when present) and each articulation's
-        ``TT.LINK_VELOCITY`` (when present) and concatenates the rows in
-        binding pattern-match order (rigid first, then per-articulation).
-        The output is NOT reordered into Newton body order — visualizers
-        that need that alignment should apply ``_view_order_tensors``
-        themselves. Falls back to ``None`` if no source is available.
+        Reads each ``TT.RIGID_BODY_VELOCITY`` binding into its pre-allocated warp
+        buffer, then concatenates rows in binding-creation order. Output is NOT
+        reordered into Newton body order — visualizers that need that alignment
+        should apply ``_view_order_tensors`` themselves.
 
         Returns:
-            ``{"linear": Tensor[N, 3], "angular": Tensor[N, 3], "source": str}``,
+            ``{"linear": Tensor[N, 3], "angular": Tensor[N, 3], "source": "rigid_body"}``,
             or ``None`` when no velocity binding exists.
         """
-        from isaaclab_ovphysx import tensor_types as TT
-
-        rigid = self._bindings.get(TT.RIGID_BODY_VELOCITY)
-        sources = []
-        if rigid is not None:
-            try:
-                vel = wp.to_torch(rigid.read())  # [N, 6]
-                sources.append(("rigid_body", vel))
-            except Exception as exc:
-                self._warn_once(
-                    "rigid-velocity-read-failed",
-                    "[OvPhysxSceneDataProvider] RIGID_BODY_VELOCITY read failed: %s",
-                    exc,
-                )
-        for entry in self._articulation_link_bindings:
-            try:
-                vel = wp.to_torch(entry["velocity"].read())  # [N, L, 6]
-                sources.append((f"articulation::{entry['root_path']}", vel.reshape(-1, 6)))
-            except Exception as exc:
-                self._warn_once(
-                    f"articulation-velocity-read-failed-{entry['root_path']}",
-                    "[OvPhysxSceneDataProvider] LINK_VELOCITY read failed for %s: %s",
-                    entry["root_path"],
-                    exc,
-                )
-
-        if not sources:
+        if not self._rigid_bindings:
             return None
-
-        all_vel = torch.cat([v for _, v in sources], dim=0).to(device=self._device, dtype=torch.float32)
-        source_label = sources[0][0] if len(sources) == 1 else "merged"
-        return {"linear": all_vel[:, :3], "angular": all_vel[:, 3:6], "source": source_label}
+        rows: list[Any] = []
+        for entry in self._rigid_bindings:
+            try:
+                entry["velocity"].read(entry["vel_buf"])
+                rows.append(wp.to_torch(entry["vel_buf"]))
+            except Exception as exc:
+                self._warn_once(
+                    f"rigid-velocity-read-failed-{entry['pattern']}",
+                    "[OvPhysxSceneDataProvider] RIGID_BODY_VELOCITY read failed for %s: %s",
+                    entry["pattern"],
+                    exc,
+                )
+        if not rows:
+            return None
+        vel = torch.cat(rows, dim=0)
+        return {"linear": vel[:, :3], "angular": vel[:, 3:6], "source": "rigid_body"}
 
     def get_contacts(self) -> dict[str, Any] | None:
         """Return contact data for the OVPhysX provider.

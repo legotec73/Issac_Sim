@@ -31,8 +31,7 @@ def stub_provider():
     """Bare provider with default buffer attrs — tests assign stage / context themselves."""
     p = object.__new__(OvPhysxSceneDataProvider)
     p._device = "cpu"
-    p._bindings = {}
-    p._articulation_link_bindings = []
+    p._rigid_bindings = []
     p._xform_views = {}
     p._xform_view_failures = set()
     p._view_order_tensors = {}
@@ -196,48 +195,51 @@ def test_build_returns_missing_when_no_clone_plan(stub_provider, newton_stub):
     assert stub_provider._last_newton_model_build_source == "missing"
 
 
-def test_setup_scene_bindings_partitions_rigid_vs_articulation(stub_provider, monkeypatch):
-    """``_setup_scene_bindings`` partitions Newton body paths into rigid-body vs articulation roots.
+def test_setup_scene_bindings_one_per_distinct_rigid_path(stub_provider, monkeypatch):
+    """Each distinct RB-prim path (in env-wildcard form) produces one pose+velocity binding pair.
 
-    Rigid-body paths get a single ``TT.RIGID_BODY_POSE`` binding with a wildcard
-    pattern. Each distinct articulation root gets its own ``TT.ARTICULATION_LINK_POSE``
-    binding.
+    Newton body paths flow through a ``UsdPhysics.RigidBodyAPI`` filter then through
+    ``_wildcard_env_paths`` for env-* dedup. For two free rigid bodies + two articulation
+    links sharing one articulation root, that yields four distinct wildcard patterns
+    (one per body relative-path), so four entries on ``_rigid_bindings``.
     """
-    # Two free rigid bodies + one articulation (two links under one root).
     stub_provider._rigid_body_paths = [
         "/World/envs/env_0/Cube",
         "/World/envs/env_0/Sphere",
         "/World/envs/env_0/Robot/link_a",
         "/World/envs/env_0/Robot/link_b",
     ]
+    stub_provider._rigid_body_view_paths = list(stub_provider._rigid_body_paths)
 
-    monkeypatch.setattr(
-        stub_provider,
-        "_classify_paths_by_articulation_root",
-        lambda paths: (
-            ["/World/envs/env_0/Cube", "/World/envs/env_0/Sphere"],
-            {"/World/envs/env_0/Robot": ["/World/envs/env_0/Robot/link_a", "/World/envs/env_0/Robot/link_b"]},
-        ),
-    )
+    # Stage stub: every Newton body path has RigidBodyAPI.
+    def fake_prim(path):
+        return SimpleNamespace(IsValid=lambda: True, HasAPI=lambda api: True)
 
-    created_bindings = []
+    stub_provider._stage = SimpleNamespace(GetPrimAtPath=fake_prim)
+
+    created = []
 
     class FakePhysX:
         def create_tensor_binding(self, pattern, tensor_type):
-            b = SimpleNamespace(pattern=pattern, tensor_type=tensor_type, count=2, shape=(2, 7), prim_paths=[])
-            created_bindings.append(b)
+            shape = (1, 7) if "POSE" in tensor_type.name else (1, 6)
+            b = SimpleNamespace(pattern=pattern, tensor_type=tensor_type, shape=shape, prim_paths=[])
+            created.append(b)
             return b
 
     stub_provider._physx = FakePhysX()
+    monkeypatch.setattr(stub_provider, "_cache_view_index_map", lambda *a, **k: None)
     stub_provider._setup_scene_bindings()
 
-    # Two rigid-body bindings (POSE + VELOCITY) + two articulation-link bindings (POSE + VELOCITY).
-    assert len(created_bindings) == 4
-    assert created_bindings[0].tensor_type == TT.RIGID_BODY_POSE
-    assert "env_*" in created_bindings[0].pattern
-    assert created_bindings[1].tensor_type == TT.RIGID_BODY_VELOCITY
-    assert created_bindings[2].tensor_type == TT.LINK_POSE
-    assert created_bindings[3].tensor_type == TT.LINK_VELOCITY
+    # Four distinct body paths -> four pose bindings + four velocity bindings = 8 total.
+    assert len(created) == 8
+    pose_types = {b.tensor_type for b in created if b.tensor_type == TT.RIGID_BODY_POSE}
+    vel_types = {b.tensor_type for b in created if b.tensor_type == TT.RIGID_BODY_VELOCITY}
+    assert pose_types == {TT.RIGID_BODY_POSE}
+    assert vel_types == {TT.RIGID_BODY_VELOCITY}
+    # All patterns use the env_* wildcard form.
+    assert all("env_*" in b.pattern for b in created)
+    # _rigid_bindings has four entries (one per pattern).
+    assert len(stub_provider._rigid_bindings) == 4
 
 
 def test_setup_scene_bindings_skips_when_physx_not_ready(stub_provider):
@@ -246,22 +248,19 @@ def test_setup_scene_bindings_skips_when_physx_not_ready(stub_provider):
     This case occurs when the provider is built before the first ``physics.reset()``
     has warmed up the ovphysx runtime.
     """
-    # Simulation manager whose get_physx_instance returns None.
     stub_provider._physx = None
     stub_provider._simulation_manager = SimpleNamespace(get_physx_instance=lambda: None)
     stub_provider._rigid_body_paths = ["/World/envs/env_0/Cube"]
 
     stub_provider._setup_scene_bindings()  # Must not raise.
 
-    assert TT.RIGID_BODY_POSE not in stub_provider._bindings
-    assert stub_provider._articulation_link_bindings == []
+    assert stub_provider._rigid_bindings == []
 
 
-def test_read_poses_merges_rigid_and_articulation_bindings(stub_provider, monkeypatch):
-    """Pose merge reads from rigid + articulation bindings and writes into pre-allocated buffers.
+def test_read_poses_merges_rigid_and_xform(stub_provider, monkeypatch):
+    """Pose merge fills rows from the rigid worker first, then ``_apply_xform_poses``.
 
-    Bodies neither binding covers fall through to ``_apply_xform_poses`` (stubbed
-    to a no-op here — its own coverage lands separately).
+    Confirms the orchestrator's source-label logic when both workers contribute.
     """
     import torch as _t
 
@@ -278,15 +277,15 @@ def test_read_poses_merges_rigid_and_articulation_bindings(stub_provider, monkey
         covered[0] = True
         return 1
 
-    def fake_articulation(positions, orientations, covered):
+    def fake_xform(positions, orientations, covered, xform_mask):
         positions[1] = _t.tensor([4.0, 5.0, 6.0])
         orientations[1] = _t.tensor([0.0, 0.0, 0.0, 1.0])
         covered[1] = True
+        xform_mask[1] = True
         return 1
 
     monkeypatch.setattr(stub_provider, "_apply_rigid_binding", fake_rigid)
-    monkeypatch.setattr(stub_provider, "_apply_articulation_bindings", fake_articulation)
-    monkeypatch.setattr(stub_provider, "_apply_xform_poses", lambda *a, **k: 0)
+    monkeypatch.setattr(stub_provider, "_apply_xform_poses", fake_xform)
 
     result = stub_provider._read_poses_from_best_source()
 
@@ -322,18 +321,36 @@ def test_get_transforms_returns_none_when_merge_fails(stub_provider, monkeypatch
     assert stub_provider.get_transforms() is None
 
 
-def test_get_velocities_returns_dict_when_rigid_binding_present(stub_provider):
-    """``get_velocities`` reads ``TT.RIGID_BODY_VELOCITY`` and splits into linear/angular."""
+def test_get_velocities_returns_dict_when_rigid_bindings_present(stub_provider):
+    """``get_velocities`` concatenates per-pattern ``RIGID_BODY_VELOCITY`` reads.
+
+    Stubs one entry on ``_rigid_bindings``: ``binding.read(dst)`` writes known
+    values into the pre-allocated warp buffer, and ``get_velocities`` returns
+    the linear/angular split.
+    """
     import torch as _t
     import warp as _wp
 
     _wp.init()
 
-    from isaaclab_ovphysx import tensor_types as TT
+    expected = _t.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
+    vel_buf = _wp.zeros((1, 6), dtype=_wp.float32, device="cpu")
 
-    vel_torch = _t.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
-    binding = SimpleNamespace(read=lambda: _wp.from_torch(vel_torch))
-    stub_provider._bindings[TT.RIGID_BODY_VELOCITY] = binding
+    def fake_read(dst):
+        # Copy expected values into the pre-allocated buffer the provider passes in.
+        _wp.copy(dst, _wp.from_torch(expected, dtype=_wp.float32))
+
+    binding = SimpleNamespace(read=fake_read)
+    stub_provider._rigid_bindings = [
+        {
+            "pattern": "/World/envs/env_*/Cube",
+            "pose": None,
+            "velocity": binding,
+            "pose_buf": None,
+            "vel_buf": vel_buf,
+            "view_key": "",
+        },
+    ]
 
     out = stub_provider.get_velocities()
     assert out is not None

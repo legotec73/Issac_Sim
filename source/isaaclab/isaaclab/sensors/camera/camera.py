@@ -117,12 +117,32 @@ class Camera(SensorBase):
             self.cfg.spawn.vertical_aperture = self.cfg.spawn.horizontal_aperture * self.cfg.height / self.cfg.width
         self._resolve_and_spawn("camera", translation=self.cfg.offset.pos, orientation=rot_offset)
 
-        # Let the renderer cfg author any backend-specific settings that
-        # must precede ``sim.reset()``. An ISP (any cfg value other than
-        # ``None``) requires the HDR AOV, and an explicit ``rgb_hdr`` request
-        # also requires the HDR-routing flag.
+        # An ISP (any ``isp_cfg`` other than ``None``) requires the HDR AOV;
+        # an explicit ``"rgb_hdr"`` in ``data_types`` also requires the
+        # HDR-routing flag flipped on the RTX-bearing backends.
         require_hdr_output = "rgb_hdr" in self.cfg.data_types or self.cfg.isp_cfg is not None
-        self.cfg.renderer_cfg.apply_pre_reset_settings(require_hdr_output=require_hdr_output)
+        
+        # TODO(follow-up PR): move this flag flip out of Camera. The cleanest path is
+        # an apply_pre_reset_settings() hook on RendererCfg (default no-op) that
+        # IsaacRtxRendererCfg overrides to flip /isaaclab/render/rtx_sensors. The
+        # flag must be set pre-sim.reset() because SimulationContext.is_rendering
+        # and several env classes read it before the renderer's __init__ runs.
+        renderer_type = getattr(self.cfg.renderer_cfg, "renderer_type", None)
+        if renderer_type == "isaac_rtx":
+            from isaaclab.app.settings_manager import get_settings_manager
+
+            settings = get_settings_manager()
+            settings.set_bool("/isaaclab/render/rtx_sensors", True)
+            if require_hdr_output:
+                settings.set_bool("/rtx/rtpt/gaussian/skipTonemapping/enabled", False)
+        elif renderer_type == "ovrtx" and require_hdr_output:
+            from isaaclab.app.settings_manager import get_settings_manager
+
+            get_settings_manager().set_bool("/rtx/rtpt/gaussian/skipTonemapping/enabled", False)
+            # FIXME: settings set_bool is a no-op for ovrtx
+            logger.error(
+                "OVRTX backend with PPISP/HDR /rtx/rtpt/gaussian/skipTonemapping/enabled to be false."
+            )
 
         # UsdGeom Camera prim for the sensor
         self._sensor_prims: list[UsdGeom.Camera] = list()

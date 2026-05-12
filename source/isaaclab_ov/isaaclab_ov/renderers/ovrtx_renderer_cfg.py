@@ -42,17 +42,3 @@ class OVRTXRendererCfg(RendererCfg):
 
     log_file_path: str = "/tmp/ovrtx_renderer.log"
     """Path for OVRTX log file."""
-
-    def apply_pre_reset_settings(self, *, require_hdr_output: bool = False) -> None:
-        """Author OVRTX-specific carb settings before ``sim.reset()``.
-
-        Disables ``/rtx/rtpt/gaussian/skipTonemapping/enabled`` when
-        ``require_hdr_output`` is ``True`` so ``ParticleField`` / 3DGS content
-        traverses the HDR → tonemap pipeline and populates the ``HdrColor`` AOV
-        the wrapper ISP reads from. OVRTX embeds the RTX core and reads the
-        same carb setting as the Kit-driven RTX backend.
-        """
-        if require_hdr_output:
-            from isaaclab.app.settings_manager import get_settings_manager
-
-            get_settings_manager().set_bool("/rtx/rtpt/gaussian/skipTonemapping/enabled", False)

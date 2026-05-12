@@ -130,37 +130,45 @@ def newton_stub(monkeypatch):
     return state
 
 
-def test_build_from_clone_plans_populates_provider_state(stub_provider, newton_stub):
-    """Building from per-group clone plans sets model, state, and rigid-body paths.
+def test_build_from_clone_plan_populates_provider_state(stub_provider, newton_stub):
+    """Building from the scene's :class:`ClonePlan` sets model, state, and rigid-body paths.
 
-    The provider derives ``(sources, destinations, mask)`` from the clone plans
-    without any auxiliary spec object; source paths recover from
-    ``dest_template.format(<first env using each prototype>)``.
+    The provider consumes the flat ``(sources, destinations, mask)`` triple directly
+    from the plan and forwards it to ``newton_visualizer_prebuild`` without any
+    auxiliary spec object.
     """
     newton_stub.model = SimpleNamespace(
         body_label=["/World/envs/env_0/Object/A"],
         articulation_label=["/World/envs/env_0/Robot"],
     )
-    plans = {
-        "/World/envs/env_{}/Object": ClonePlan(
-            dest_template="/World/envs/env_{}/Object",
-            prototype_paths=["/World/template/Object/proto_0", "/World/template/Object/proto_1"],
-            clone_mask=torch.tensor([[True, False, True, False], [False, True, False, True]], dtype=torch.bool),
+    plan = ClonePlan(
+        sources=(
+            "/World/envs/env_0/Object",
+            "/World/envs/env_1/Object",
+            "/World/envs/env_0/Robot",
         ),
-        "/World/envs/env_{}/Robot": ClonePlan(
-            dest_template="/World/envs/env_{}/Robot",
-            prototype_paths=["/World/template/Robot/proto_0"],
-            clone_mask=torch.tensor([[True, True, True, True]], dtype=torch.bool),
+        destinations=(
+            "/World/envs/env_{}/Object",
+            "/World/envs/env_{}/Object",
+            "/World/envs/env_{}/Robot",
         ),
-    }
+        clone_mask=torch.tensor(
+            [
+                [True, False, True, False],
+                [False, True, False, True],
+                [True, True, True, True],
+            ],
+            dtype=torch.bool,
+        ),
+    )
     stub_provider._stage = _stage_with_envs(num_envs=4)
     stub_provider._simulation_context = SimpleNamespace(
-        get_clone_plans=lambda: plans,
+        get_clone_plan=lambda: plan,
         physics_manager=type("OvPhysxManager", (), {"__name__": "OvPhysxManager"}),
     )
     stub_provider._needs_newton_sync = True
 
-    stub_provider._build_newton_model_from_clone_plans()
+    stub_provider._build_newton_model_from_clone_plan()
 
     assert stub_provider._newton_model is newton_stub.model
     assert stub_provider._newton_state is newton_stub.state_obj
@@ -168,20 +176,20 @@ def test_build_from_clone_plans_populates_provider_state(stub_provider, newton_s
     assert stub_provider._last_newton_model_build_source == "built"
     assert len(newton_stub.calls) == 1
     call = newton_stub.calls[0]
-    # Two prototype rows from the Object plan (one per prototype) + one row from the Robot plan.
+    # All three source rows have at least one True column, so none are dropped.
     assert len(call["sources"]) == 3
 
 
-def test_build_returns_missing_when_no_clone_plans(stub_provider, newton_stub):
-    """An empty clone-plan map logs 'missing' and clears Newton state."""
+def test_build_returns_missing_when_no_clone_plan(stub_provider, newton_stub):
+    """A missing clone plan logs 'missing' and clears Newton state."""
     stub_provider._stage = _stage_with_envs(num_envs=2)
     stub_provider._simulation_context = SimpleNamespace(
-        get_clone_plans=lambda: {},
+        get_clone_plan=lambda: None,
         physics_manager=type("OvPhysxManager", (), {"__name__": "OvPhysxManager"}),
     )
     stub_provider._needs_newton_sync = True
 
-    stub_provider._build_newton_model_from_clone_plans()
+    stub_provider._build_newton_model_from_clone_plan()
 
     assert stub_provider._newton_model is None
     assert stub_provider._newton_state is None

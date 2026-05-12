@@ -385,7 +385,7 @@ def test_multi_mesh_consumes_clone_plan_without_usd_object_clones(sim_ground):
     assert env2_object is None or not env2_object.IsValid()
 
     # Shorter ClonePlan rows are padded with a dummy mesh pose far outside the ray-cast range.
-    mesh_positions = sensor._mesh_positions_w_torch.cpu()
+    mesh_positions = wp.to_torch(sensor._mesh_positions_w).cpu()
     assert sensor._mesh_ids_wp.shape == (num_envs, 2)
     assert mesh_positions.shape == (num_envs, 2, 3)
     assert torch.linalg.norm(mesh_positions[0, 1]) > _DUMMY_MESH_POSITION_NORM
@@ -518,7 +518,7 @@ def test_update_mesh_transforms_non_identity_offset(sim_ground):
 
     # Verify mesh position: body at (0,0,2) rotated 90deg Z, child offset (1,0,0) local
     # Expected: (0, 0, 2) + rotate(90degZ, (1,0,0)) = (0, 0, 2) + (0, 1, 0) = (0, 1, 2)
-    mesh_pos = sensor._mesh_positions_w_torch.clone()
+    mesh_pos = wp.to_torch(sensor._mesh_positions_w).clone()
     np.testing.assert_allclose(
         mesh_pos[0, 0].cpu().numpy(),
         [0.0, 1.0, 2.0],

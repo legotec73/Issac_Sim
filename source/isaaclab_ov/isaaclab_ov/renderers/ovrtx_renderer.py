@@ -39,7 +39,6 @@ import isaaclab.utils.warp  # noqa: F401  # initializes Warp runtime
 os.environ["OVRTX_SKIP_USD_CHECK"] = "1"
 
 import ovrtx
-from isaaclab_ppisp import PpispPipeline
 from ovrtx import Device, PrimMode, Renderer, RendererConfig, Semantic
 from packaging.version import Version
 
@@ -65,6 +64,8 @@ from .ovrtx_usd import (
 )
 
 if TYPE_CHECKING:
+    from isaaclab_ppisp import PpispPipeline
+
     from isaaclab.sensors.camera.camera_data import CameraData
 
 from isaaclab.renderers.camera_render_spec import CameraRenderSpec
@@ -124,11 +125,13 @@ class OVRTXRenderData:
         self.warp_buffers: dict[str, wp.array] = {}
         self.output_data: dict[str, torch.Tensor] | None = None
         """Caller-owned torch output tensors; kept for the PPISP dispatch (which needs torch refs)."""
-        self.ppisp_pipeline: PpispPipeline | None = (
-            PpispPipeline(spec.cfg.isp_cfg) if spec.cfg.isp_cfg is not None else None
-        )
-        """Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
-        ``isp_cfg`` is already fully normalised by the time it reaches here (Camera does it)."""
+        # Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
+        # ``isp_cfg`` is already fully normalised by the time it reaches here (Camera does it).
+        self.ppisp_pipeline: PpispPipeline | None = None
+        if spec.cfg.isp_cfg is not None:
+            from isaaclab_ppisp import PpispPipeline
+
+            self.ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg)
         self.hdr_scratch_torch: torch.Tensor | None = None
         """Internal HDR scratch torch tensor allocated when PPISP is composed but
         the user did not request ``"rgb_hdr"`` in ``data_types``."""
@@ -197,14 +200,12 @@ class OVRTXRenderer(BaseRenderer):
         the RTX exposure model OVRTX embeds does not compound on top of the
         ISP. Without an ISP, the camera prim's authored exposure is left alone.
         """
-        from isaaclab_ppisp import resolve_and_normalize
+        from isaaclab_ppisp import apply_rtx_exposure_overrides, resolve_and_normalize
 
         spec.cfg.isp_cfg = resolve_and_normalize(spec.cfg.isp_cfg, stage, spec.camera_prim_paths[0])
         if spec.cfg.isp_cfg is None:
             return
-        from .ovrtx_renderer_isp import apply_isp_camera_overrides
-
-        apply_isp_camera_overrides(stage, list(spec.camera_prim_paths))
+        apply_rtx_exposure_overrides(stage, list(spec.camera_prim_paths))
 
     def prepare_stage(self, stage: Any, num_envs: int) -> None:
         """Export the USD stage for OVRTX before create_render_data.

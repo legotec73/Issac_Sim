@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import warp as wp
-from isaaclab_ppisp import PpispPipeline
 from packaging import version
 
 from pxr import Sdf
@@ -32,6 +31,8 @@ from .isaac_rtx_renderer_utils import ensure_isaac_rtx_render_update, ensure_rtx
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from isaaclab_ppisp import PpispPipeline
+
     from isaaclab.sensors.camera.camera_data import CameraData
 
 from .isaac_rtx_renderer_cfg import IsaacRtxRendererCfg
@@ -111,14 +112,12 @@ class IsaacRtxRenderer(BaseRenderer):
         RTX's physical-camera exposure model does not compound on top of the
         ISP. Without an ISP, the camera prim's authored exposure is left alone.
         """
-        from isaaclab_ppisp import resolve_and_normalize
+        from isaaclab_ppisp import apply_rtx_exposure_overrides, resolve_and_normalize
 
         spec.cfg.isp_cfg = resolve_and_normalize(spec.cfg.isp_cfg, stage, spec.camera_prim_paths[0])
         if spec.cfg.isp_cfg is None:
             return
-        from .isaac_rtx_renderer_isp import apply_isp_camera_overrides
-
-        apply_isp_camera_overrides(stage, list(spec.camera_prim_paths))
+        apply_rtx_exposure_overrides(stage, list(spec.camera_prim_paths))
 
     def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
         """Publish the per-output Replicator layout this RTX backend writes.
@@ -296,7 +295,11 @@ class IsaacRtxRenderer(BaseRenderer):
         for annotator in annotators.values():
             annotator.attach(render_product_paths)
 
-        ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg, stage=stage) if spec.cfg.isp_cfg is not None else None
+        ppisp_pipeline = None
+        if spec.cfg.isp_cfg is not None:
+            from isaaclab_ppisp import PpispPipeline
+
+            ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg, stage=stage)
 
         return IsaacRtxRenderData(
             annotators=annotators,

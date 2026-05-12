@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 import newton
 import torch
 import warp as wp
-from isaaclab_ppisp import PpispPipeline
 
 from isaaclab.renderers import BaseRenderer, RenderBufferKind, RenderBufferSpec
 from isaaclab.renderers.camera_render_spec import CameraRenderSpec
@@ -24,6 +23,8 @@ from isaaclab.utils.math import convert_camera_frame_orientation_convention
 from .newton_warp_renderer_cfg import NewtonWarpRendererCfg
 
 if TYPE_CHECKING:
+    from isaaclab_ppisp import PpispPipeline
+
     from isaaclab.physics import BaseSceneDataProvider
     from isaaclab.sensors.camera.camera_data import CameraData
 
@@ -55,11 +56,13 @@ class RenderData:
         self.height = getattr(spec.cfg, "height", 100)
         self.output_data: dict[str, torch.Tensor] | None = None
         """Caller-owned torch output tensors; kept for the PPISP dispatch (which needs torch refs)."""
-        self.ppisp_pipeline: PpispPipeline | None = (
-            PpispPipeline(spec.cfg.isp_cfg) if spec.cfg.isp_cfg is not None else None
-        )
-        """Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
-        ``isp_cfg`` is already fully normalised by Camera by the time it reaches here."""
+        # Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
+        # ``isp_cfg`` is already fully normalised by Camera by the time it reaches here.
+        self.ppisp_pipeline: PpispPipeline | None = None
+        if spec.cfg.isp_cfg is not None:
+            from isaaclab_ppisp import PpispPipeline
+
+            self.ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg)
         self.hdr_scratch_torch: torch.Tensor | None = None
         """Internal HDR scratch torch tensor allocated when PPISP is composed but
         the user did not request ``"rgb_hdr"`` in ``data_types``."""

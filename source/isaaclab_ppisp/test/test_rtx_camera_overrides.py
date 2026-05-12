@@ -3,15 +3,15 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Tests for the RTX-side ISP camera overrides."""
+"""Tests for the RTX-side camera-exposure overrides applied when PPISP is active."""
 
-from isaaclab_physx.renderers.isaac_rtx_renderer_isp import apply_isp_camera_overrides
+from isaaclab_ppisp import apply_rtx_exposure_overrides
 
 from pxr import Sdf, Usd, UsdGeom
 
 
-def test_apply_isp_camera_overrides_resets_authored_exposure_values():
-    """When wrapper ISP is the ISP authority, the camera prim's RTX-side exposure must be neutral."""
+def test_apply_rtx_exposure_overrides_resets_authored_exposure_values():
+    """When PPISP is the ISP authority, the camera prim's RTX-side exposure must be neutral."""
     stage = Usd.Stage.CreateInMemory()
     cam = UsdGeom.Camera.Define(stage, "/World/Camera")
     prim = cam.GetPrim()
@@ -22,7 +22,7 @@ def test_apply_isp_camera_overrides_resets_authored_exposure_values():
     prim.CreateAttribute("exposure:responsivity", Sdf.ValueTypeNames.Float).Set(0.5)
     prim.CreateAttribute("exposure:time", Sdf.ValueTypeNames.Float).Set(1.0 / 60.0)
 
-    apply_isp_camera_overrides(stage, ["/World/Camera"])
+    apply_rtx_exposure_overrides(stage, ["/World/Camera"])
 
     assert prim.GetAttribute("exposure").Get() == 0.0
     assert prim.GetAttribute("exposure:fStop").Get() == 1.0

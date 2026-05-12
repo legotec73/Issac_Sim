@@ -3,33 +3,25 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""RTX-specific per-camera-prim USD overrides authored for wrapper-side ISP.
+"""RTX-specific per-camera-prim USD overrides authored when PPISP is active.
 
 Kept in a Kit-free module (no ``omni.*`` imports) so it can be unit-tested
-without booting Isaac Sim.
-
-.. note::
-    Intentional duplicate of
-    :mod:`isaaclab_physx.renderers.isaac_rtx_renderer_isp` — both
-    Kit-driven Isaac RTX and Kit-less OVRTX embed the same RTX core and
-    author the same exposure schema. Sibling packages cannot cleanly share
-    code without setting a new dependency direction precedent, so the two
-    copies are kept in sync by hand. **Update both files together.**
+without booting Isaac Sim. Both Kit-driven Isaac RTX and Kit-less OVRTX embed
+the same RTX core and author the same exposure schema, so the helper lives
+here in :mod:`isaaclab_ppisp` and is called from both backends'
+``prepare_cameras`` hook.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from pxr import Sdf
-
-# Neutral RTX-side exposure values authored on the camera prim when the
-# wrapper ISP is the ISP authority. RTX otherwise compounds its own
-# physical-camera exposure model on top of the wrapper-side ISP, leaving
-# the HDR AOV under- or over-exposed. The ISP supplies its own
-# ``responsivity`` / ``exposureOffset``; pinning the stage-side values
-# keeps RTX's exposure stage a no-op.
-_ISP_NEUTRAL_CAMERA_EXPOSURE: tuple[tuple[str, float], ...] = (
+# Neutral RTX-side exposure values authored on the camera prim when PPISP is
+# the ISP authority. RTX otherwise compounds its own physical-camera exposure
+# model on top of PPISP, leaving the HDR AOV under- or over-exposed. PPISP
+# supplies its own ``responsivity`` / ``exposureOffset``; pinning the
+# stage-side values keeps RTX's exposure stage a no-op.
+_NEUTRAL_CAMERA_EXPOSURE: tuple[tuple[str, float], ...] = (
     ("exposure", 0.0),
     ("exposure:fStop", 1.0),
     ("exposure:iso", 100.0),
@@ -38,13 +30,13 @@ _ISP_NEUTRAL_CAMERA_EXPOSURE: tuple[tuple[str, float], ...] = (
 )
 
 
-def apply_isp_camera_overrides(stage: Any, prim_paths: list[str]) -> None:
+def apply_rtx_exposure_overrides(stage: Any, prim_paths: list[str]) -> None:
     """Pin RTX-side exposure to neutral and apply the API schema on each camera prim.
 
     On every prim in ``prim_paths``:
 
     1. Author neutral ``exposure:*`` values from
-       :data:`_ISP_NEUTRAL_CAMERA_EXPOSURE`.
+       :data:`_NEUTRAL_CAMERA_EXPOSURE`.
     2. Apply the ``OmniRtxCameraExposureAPI_1`` API schema via
        ``SetMetadata("apiSchemas", ...)``. In Kit, ``omni.kit``'s USD
        watcher pumps a camera prim's ``exposure:*`` attributes into the
@@ -60,6 +52,8 @@ def apply_isp_camera_overrides(stage: Any, prim_paths: list[str]) -> None:
         stage: USD stage containing the camera prim(s).
         prim_paths: Resolved camera prim paths (typically one per env).
     """
+    from pxr import Sdf
+
     for prim_path in prim_paths:
         prim = stage.GetPrimAtPath(prim_path)
         if not prim or not prim.IsValid():
@@ -69,7 +63,7 @@ def apply_isp_camera_overrides(stage: Any, prim_paths: list[str]) -> None:
         if "OmniRtxCameraExposureAPI_1" not in existing:
             merged = Sdf.TokenListOp.Create(prependedItems=["OmniRtxCameraExposureAPI_1", *existing])
             prim.SetMetadata("apiSchemas", merged)
-        for attr_name, attr_value in _ISP_NEUTRAL_CAMERA_EXPOSURE:
+        for attr_name, attr_value in _NEUTRAL_CAMERA_EXPOSURE:
             attr = prim.GetAttribute(attr_name)
             if not attr:
                 attr = prim.CreateAttribute(attr_name, Sdf.ValueTypeNames.Float)

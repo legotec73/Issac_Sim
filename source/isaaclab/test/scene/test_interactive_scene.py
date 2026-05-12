@@ -7,8 +7,8 @@
 
 from isaaclab.app import AppLauncher
 
-# launch omniverse app
-simulation_app = AppLauncher(headless=True).app
+# launch omniverse app — cameras are needed by the scene-partitioning regression tests below
+simulation_app = AppLauncher(headless=True, enable_cameras=True).app
 
 """Rest everything follows."""
 
@@ -17,15 +17,19 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import warp as wp
 
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import ArticulationCfg, RigidObjectCfg, RigidObjectCollectionCfg
 from isaaclab.physics.scene_data_requirements import SceneDataRequirement
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
+from isaaclab.sensors.camera import CameraCfg
 from isaaclab.sim import build_simulation_context
 from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
+from isaaclab.assets import AssetBaseCfg
+from isaaclab_assets import KUKA_ALLEGRO_CFG
 
 
 @configclass
@@ -163,6 +167,9 @@ def test_clone_environments_executes_env_root_plan_with_positions(monkeypatch: p
     )
     # Avoid binding this unit test to global SimulationContext singleton state.
     monkeypatch.setattr(InteractiveScene, "device", property(lambda self: "cpu"))
+    # This test mocks ``stage`` with a bare ``object()``; the partition USD walk needs a real
+    # stage and is exercised end-to-end by ``test_partitioning_isolates_*`` below.
+    monkeypatch.setattr(InteractiveScene, "author_scene_partitions", lambda self: None)
 
     # ``disabled_fabric_change_notifies`` resolves the stage via UsdUtils.StageCache and would
     # crash on the bare ``object()`` mocked above. This unit test exercises clone-dispatch
@@ -453,6 +460,133 @@ def test_aggregate_scene_data_requirements_merges_visualizers_and_renderers(monk
     assert len(posted) == 1
     merged = posted[0]
     assert merged.requires_newton_model
+
+
+@pytest.mark.isaacsim_ci
+def test_partitioning_isolates_rigid_object():
+    """Per-env :class:`~isaaclab.assets.RigidObject` instances at unique world positions render
+    as visibly different per-env tiles when RTX honors ``primvars:omni:scenePartition``."""
+
+    @configclass
+    class _Scene(InteractiveSceneCfg):
+        ground = AssetBaseCfg(prim_path="/World/Ground", spawn=sim_utils.GroundPlaneCfg())
+        light = AssetBaseCfg(
+            prim_path="/World/Light", spawn=sim_utils.DomeLightCfg(intensity=2000.0, color=(0.9, 0.9, 0.9))
+        )
+        cube = RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/Cube",
+            spawn=sim_utils.CuboidCfg(
+                size=(0.25, 0.25, 0.25),
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.9, 0.2, 0.2)),
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(disable_gravity=True),
+                collision_props=sim_utils.CollisionPropertiesCfg(),
+                mass_props=sim_utils.MassPropertiesCfg(mass=0.2),
+            ),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=(2.0, 0.0, 1.0)),
+        )
+        camera = CameraCfg(
+            prim_path="{ENV_REGEX_NS}/Camera",
+            update_period=0.0,
+            height=128,
+            width=192,
+            data_types=["rgb"],
+            spawn=sim_utils.PinholeCameraCfg(
+                focal_length=24.0, focus_distance=400.0, horizontal_aperture=20.0, clipping_range=(0.05, 100.0)
+            ),
+            offset=CameraCfg.OffsetCfg(pos=(0.0, 0.0, 1.0), rot=(0.0, 0.0, 0.0, 1.0), convention="world"),
+        )
+
+    with build_simulation_context(device="cuda:0", dt=1.0 / 60.0) as sim:
+        sim._app_control_on_stop_handle = None
+        scene = InteractiveScene(_Scene(num_envs=4, env_spacing=0.0, replicate_physics=False))
+        sim.reset()
+        # one settle step so RigidObject data buffers are populated before we write into them
+        sim.step()
+        scene.update(sim.cfg.dt)
+
+        cube = scene["cube"]
+        device = cube.device
+        rng = torch.Generator(device=device).manual_seed(1234)
+        offsets = (torch.rand((scene.num_envs, 2), generator=rng, device=device) - 0.5) * 1.0
+        root_pose = torch.zeros((scene.num_envs, 7), device=device)
+        root_pose[:, 0] = 2.0
+        root_pose[:, 1] = offsets[:, 0]
+        root_pose[:, 2] = 1.0 + offsets[:, 1]
+        root_pose[:, 6] = 1.0
+        cube.write_root_pose_to_sim_index(
+            root_pose=wp.from_torch(root_pose.contiguous(), dtype=wp.transformf),
+            env_ids=wp.from_torch(torch.arange(scene.num_envs, device=device, dtype=torch.int32)),
+        )
+        for _ in range(4):
+            sim.step()
+            scene.update(sim.cfg.dt)
+
+        rgb = scene["camera"].data.output["rgb"].float()
+        max_diff = max(float((rgb[0] - rgb[i]).abs().mean()) for i in range(1, rgb.shape[0]))
+        assert max_diff > 3.0, (
+            f"RigidObject tiles render near-identical content (max tile diff {max_diff:.3f}). "
+            "Top-level partitioning may have regressed."
+        )
+
+
+@pytest.mark.isaacsim_ci
+@pytest.mark.xfail(
+    reason=(
+        "RTX does not currently isolate Articulations across per-env partitions in this Isaac Sim build. "
+        "Will XPASS once the renderer-side fix lands."
+    ),
+    strict=False,
+)
+def test_partitioning_isolates_articulation():
+    """Per-env :class:`~isaaclab.assets.Articulation` instances driven to wildly different joint
+    poses do not isolate today — every per-env tile renders the overlay of all N robots."""
+
+    @configclass
+    class _Scene(InteractiveSceneCfg):
+        light = AssetBaseCfg(
+            prim_path="/World/Light", spawn=sim_utils.DomeLightCfg(intensity=2000.0, color=(0.9, 0.9, 0.9))
+        )
+        robot: ArticulationCfg = KUKA_ALLEGRO_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+        camera = CameraCfg(
+            prim_path="{ENV_REGEX_NS}/Camera",
+            update_period=0.0,
+            height=128,
+            width=192,
+            data_types=["rgb"],
+            spawn=sim_utils.PinholeCameraCfg(
+                focal_length=18.0, focus_distance=400.0, horizontal_aperture=24.0, clipping_range=(0.05, 100.0)
+            ),
+            offset=CameraCfg.OffsetCfg(pos=(-1.5, 0.0, 0.7), rot=(0.0, 0.0, 0.0, 1.0), convention="world"),
+        )
+
+    with build_simulation_context(device="cuda:0", dt=1.0 / 60.0) as sim:
+        sim._app_control_on_stop_handle = None
+        scene = InteractiveScene(_Scene(num_envs=4, env_spacing=0.0, replicate_physics=False))
+        sim.reset()
+
+        robot = scene["robot"]
+        device = robot.device
+        rng = torch.Generator(device=device).manual_seed(1234)
+        # Spread joint positions across the full soft joint range so each env's robot is in a
+        # visibly distinct pose. When partitioning is broken, the four poses overlay in every
+        # tile and the resulting "salad" of ghost robots is obvious to the eye.
+        limits = robot.data.soft_joint_pos_limits.torch
+        target_pos = limits[..., 0] + (limits[..., 1] - limits[..., 0]) * torch.rand(
+            (scene.num_envs, robot.num_joints), generator=rng, device=device
+        )
+        robot.write_joint_position_to_sim_index(position=target_pos)
+        robot.set_joint_position_target_index(target=target_pos)
+        for _ in range(4):
+            scene.write_data_to_sim()
+            sim.step()
+            scene.update(sim.cfg.dt)
+
+        rgb = scene["camera"].data.output["rgb"].float()
+        max_diff = max(float((rgb[0] - rgb[i]).abs().mean()) for i in range(1, rgb.shape[0]))
+        assert max_diff > 5.0, (
+            f"Articulation tiles render near-identical content (max tile diff {max_diff:.3f}). "
+            "Expected today; will XPASS when the RTX articulation path is fixed."
+        )
 
 
 def assert_state_equal(s1: dict, s2: dict, path=""):

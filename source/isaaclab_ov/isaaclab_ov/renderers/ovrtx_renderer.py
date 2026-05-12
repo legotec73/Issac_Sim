@@ -51,6 +51,7 @@ from .ovrtx_renderer_kernels import (
     create_camera_transforms_kernel,
     extract_all_depth_tiles_kernel,
     extract_all_depth_tiles_kernel_legacy,
+    extract_all_rgb_float_tiles_kernel,
     extract_all_rgba_tiles_kernel,
     generate_random_colors_from_ids_kernel,
     generate_random_colors_from_ids_kernel_legacy,
@@ -137,6 +138,7 @@ class OVRTXRenderer(BaseRenderer):
         return {
             RenderBufferKind.RGBA: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.RGB: RenderBufferSpec(3, torch.uint8),
+            RenderBufferKind.RGB_HDR: RenderBufferSpec(3, torch.float32),
             RenderBufferKind.ALBEDO: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.SIMPLE_SHADING_CONSTANT_DIFFUSE: RenderBufferSpec(3, torch.uint8),
             RenderBufferKind.SIMPLE_SHADING_DIFFUSE_MDL: RenderBufferSpec(3, torch.uint8),
@@ -174,6 +176,21 @@ class OVRTXRenderer(BaseRenderer):
             )
         logger.info("OVRTX renderer created successfully")
 
+    def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
+        """Apply OVRTX-specific USD overrides on the resolved camera prims.
+
+        When a wrapper-side ISP is configured, pins ``exposure:*`` to neutral
+        and applies ``OmniRtxCameraExposureAPI_1`` so the RTX exposure model
+        OVRTX embeds does not compound on top of the ISP. Without an ISP, the
+        camera prim's authored exposure is left alone. Delegates to
+        :func:`~isaaclab_ov.renderers.ovrtx_renderer_isp.apply_isp_camera_overrides`.
+        """
+        if spec.cfg.isp_cfg is None:
+            return
+        from .ovrtx_renderer_isp import apply_isp_camera_overrides
+
+        apply_isp_camera_overrides(stage, list(spec.camera_prim_paths))
+
     def prepare_stage(self, stage: Any, num_envs: int) -> None:
         """Export the USD stage for OVRTX before create_render_data.
 
@@ -203,6 +220,8 @@ class OVRTXRenderer(BaseRenderer):
         height = spec.cfg.height
         num_envs = spec.num_instances
         data_types = spec.cfg.data_types if spec.cfg.data_types else ["rgb"]
+        if spec.cfg.isp_cfg is not None and "rgb_hdr" not in data_types:
+            data_types = [*data_types, "rgb_hdr"]
 
         env_0_prefix = "/World/envs/env_0/"
         first_cam_path = spec.camera_prim_paths[0]
@@ -548,6 +567,25 @@ class OVRTXRenderer(BaseRenderer):
                     device=DEVICE,
                 )
 
+    def _extract_hdr_color_tiles(
+        self, render_data: OVRTXRenderData, tiled_data: wp.array, output_buffers: dict
+    ) -> None:
+        """Extract per-env HdrColor tiles into output_buffers."""
+        if "rgb_hdr" not in output_buffers:
+            return
+        wp.launch(
+            kernel=extract_all_rgb_float_tiles_kernel,
+            dim=(render_data.num_envs, render_data.height, render_data.width),
+            inputs=[
+                tiled_data,
+                output_buffers["rgb_hdr"],
+                render_data.num_cols,
+                render_data.width,
+                render_data.height,
+            ],
+            device=DEVICE,
+        )
+
     def _process_render_frame(self, render_data: OVRTXRenderData, frame, output_buffers: dict) -> None:
         """Extract RGB, depth, albedo, and semantic from a single render frame into output_buffers."""
         if "LdrColor" in frame.render_vars:
@@ -584,6 +622,17 @@ class OVRTXRenderer(BaseRenderer):
             with frame.render_vars["DiffuseAlbedoSD"].map(device=Device.CUDA) as mapping:
                 tiled_albedo_data = wp.from_dlpack(mapping.tensor)
                 self._extract_rgba_tiles(render_data, tiled_albedo_data, output_buffers, "albedo", suffix="albedo")
+
+        if "HdrColor" in frame.render_vars and "rgb_hdr" in output_buffers:
+            with frame.render_vars["HdrColor"].map(device=Device.CUDA) as mapping:
+                tiled_hdr_data = wp.from_dlpack(mapping.tensor)
+                # ``HdrColor`` is authored as ``RGBA16F`` in the RenderProduct, so the
+                # mapped tensor lands as ``float16``. ``extract_all_rgb_float_tiles_kernel``
+                # declares its tiled input as ``wp.float32``, so cast once via torch
+                # (numeric cast, not a bit reinterpretation like the depth path).
+                if tiled_hdr_data.dtype == wp.float16:
+                    tiled_hdr_data = wp.from_torch(wp.to_torch(tiled_hdr_data).to(torch.float32), dtype=wp.float32)
+                self._extract_hdr_color_tiles(render_data, tiled_hdr_data, output_buffers)
 
         if "SemanticSegmentation" in frame.render_vars and "semantic_segmentation" in output_buffers:
             with frame.render_vars["SemanticSegmentation"].map(device=Device.CUDA) as mapping:

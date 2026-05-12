@@ -17,7 +17,6 @@ from pxr import UsdGeom
 
 import isaaclab.sim as sim_utils
 import isaaclab.utils.sensors as sensor_utils
-from isaaclab.app.settings_manager import get_settings_manager
 from isaaclab.renderers import BaseRenderer, CameraRenderSpec
 from isaaclab.sim.views import FrameView
 from isaaclab.utils import to_camel_case
@@ -29,6 +28,7 @@ from isaaclab.utils.math import (
 
 from ..sensor_base import SensorBase
 from .camera_data import CameraData, RenderBufferKind
+from .camera_isp import CameraISP, CameraISPMode, resolve_isp_cfg_from_mode
 
 if TYPE_CHECKING:
     from .camera_cfg import CameraCfg
@@ -108,16 +108,9 @@ class Camera(SensorBase):
         # initialize base class
         super().__init__(cfg)
 
-        # TODO(follow-up PR): move this flag flip out of Camera. The cleanest path is
-        # an apply_pre_reset_settings() hook on RendererCfg (default no-op) that
-        # IsaacRtxRendererCfg overrides to flip /isaaclab/render/rtx_sensors. The
-        # flag must be set pre-sim.reset() because SimulationContext.is_rendering
-        # and several env classes read it before the renderer's __init__ runs.
-        renderer_type = getattr(self.cfg.renderer_cfg, "renderer_type", None)
-        if renderer_type == "isaac_rtx":
-            get_settings_manager().set_bool("/isaaclab/render/rtx_sensors", True)
-
-        # Compute camera orientation (convention conversion) and spawn
+        # Compute camera orientation (convention conversion) and spawn — must
+        # happen before the ISP cfg is resolved so the camera prim is on the
+        # stage and discoverable by ``resolve_isp_cfg_from_mode``.
         rot = torch.tensor(self.cfg.offset.rot, dtype=torch.float32, device="cpu").unsqueeze(0)
         rot_offset = convert_camera_frame_orientation_convention(
             rot, origin=self.cfg.offset.convention, target="opengl"
@@ -127,6 +120,26 @@ class Camera(SensorBase):
             self.cfg.spawn.vertical_aperture = self.cfg.spawn.horizontal_aperture * self.cfg.height / self.cfg.width
         self._resolve_and_spawn("camera", translation=self.cfg.offset.pos, orientation=rot_offset)
 
+        # If ``isp_cfg`` is a sentinel mode, walk the stage to discover a concrete
+        # cfg now that the camera prim is authored. Resolves to ``None`` when no
+        # ISP authoring matches.
+        if isinstance(self.cfg.isp_cfg, CameraISPMode):
+            matched_prims = list(sim_utils.find_matching_prims(self.cfg.prim_path, self.stage))
+            camera_path = str(matched_prims[0].GetPath()) if matched_prims else self.cfg.prim_path
+            self.cfg.isp_cfg = resolve_isp_cfg_from_mode(self.cfg.isp_cfg, self.stage, camera_path)
+
+        # Compose a wrapper-side ISP pipeline if a cfg ended up set. ``CameraISP``
+        # owns the HDR buffer allocation + kernel dispatch.
+        self._isp_pipeline: CameraISP | None = (
+            CameraISP(self.cfg.isp_cfg, stage=self.stage) if self.cfg.isp_cfg is not None else None
+        )
+
+        # Let the renderer cfg author any backend-specific carb settings that
+        # must precede ``sim.reset()``. An ISP needs the HDR AOV, and an explicit
+        # ``rgb_hdr`` request also requires the HDR-routing flag.
+        require_hdr_output = "rgb_hdr" in self.cfg.data_types or self._isp_pipeline is not None
+        self.cfg.renderer_cfg.apply_pre_reset_settings(require_hdr_output=require_hdr_output)
+
         # UsdGeom Camera prim for the sensor
         self._sensor_prims: list[UsdGeom.Camera] = list()
         # Allocated in :meth:`_create_buffers` once the renderer's output contract is known.
@@ -134,6 +147,7 @@ class Camera(SensorBase):
         # Renderer and render data — assigned in _initialize_impl.
         self._renderer: BaseRenderer | None = None
         self._render_data = None
+        self._renderer_output_data: dict[str, torch.Tensor] | None = None
 
     def __del__(self):
         """Unsubscribes from callbacks and cleans up renderer resources."""
@@ -376,6 +390,31 @@ class Camera(SensorBase):
         self._renderer = sim_ctx.render_context.get_renderer(self.cfg.renderer_cfg)
         logger.info("Using renderer: %s", type(self._renderer).__name__)
 
+        # Build the render spec early — both the wrapper ISP (which delegates
+        # any renderer-side per-camera setup) and ``create_render_data`` consume
+        # it, and the prims are already authored at this point.
+        cam_paths = tuple(str(p.GetPath()) for p in sim_utils.find_matching_prims(self.cfg.prim_path, self.stage))
+        env_0_prefix = "/World/envs/env_0/"
+        rel_under_env0 = (
+            cam_paths[0].removeprefix(env_0_prefix) if cam_paths and cam_paths[0].startswith(env_0_prefix) else ""
+        )
+        device_str = self._device if isinstance(self._device, str) else str(self._device)
+        render_spec = CameraRenderSpec(
+            cfg=self.cfg,
+            device=device_str,
+            num_instances=len(cam_paths),
+            camera_prim_paths=cam_paths,
+            view_count=len(cam_paths),
+            camera_path_relative_to_env_0=rel_under_env0,
+        )
+
+        # Delegate any wrapper-ISP-driven per-camera setup — must run **before**
+        # ``ensure_prepare_stage`` so renderers that snapshot the stage
+        # (ovrtx's ``stage.Export``) capture the resulting overrides in their
+        # exported USD.
+        if self._isp_pipeline is not None:
+            self._renderer.prepare_cameras(self.stage, render_spec)
+
         # Stage preprocessing must happen before creating the view because the view keeps
         # references to prims located in the stage.
         sim_ctx.render_context.ensure_prepare_stage(self.stage, self._num_envs)
@@ -403,21 +442,6 @@ class Camera(SensorBase):
             # Add to list
             self._sensor_prims.append(UsdGeom.Camera(cam_prim))
 
-        # View needs to exist before creating render data
-        cam_paths = tuple(cam_prim.GetPath().pathString for cam_prim in self._view.prims)
-        env_0_prefix = "/World/envs/env_0/"
-        rel_under_env0 = (
-            cam_paths[0].removeprefix(env_0_prefix) if cam_paths and cam_paths[0].startswith(env_0_prefix) else ""
-        )
-        device_str = self._device if isinstance(self._device, str) else str(self._device)
-        render_spec = CameraRenderSpec(
-            cfg=self.cfg,
-            device=device_str,
-            num_instances=self.num_instances,
-            camera_prim_paths=cam_paths,
-            view_count=self._view.count,
-            camera_path_relative_to_env_0=rel_under_env0,
-        )
         self._render_data = self._renderer.create_render_data(render_spec)
 
         # Create internal buffers (includes intrinsic matrix and pose init)
@@ -446,6 +470,7 @@ class Camera(SensorBase):
         else:
             renderer.render(self._render_data)
             renderer.read_output(self._render_data, self._data)
+        self._apply_isp_if_needed()
 
     """
     Private Helpers
@@ -470,6 +495,12 @@ class Camera(SensorBase):
                 "\n\tHint: If you need to work with these sensor types, we recommend using their fast counterparts."
                 f"\n\t\tFast counterparts: {fast_common_elements}"
             )
+        # Wrapper ISP requires an LDR colour output to write into. ``CameraISP``
+        # normalises the cfg itself on construction; here we only validate the
+        # data-types contract. ``None`` is the explicit "no ISP" input and
+        # doesn't trigger the requirement.
+        if cfg.isp_cfg is not None and not any(data_type in ("rgb", "rgba") for data_type in cfg.data_types):
+            raise ValueError("CAMERA ISP requires 'rgb' or 'rgba' as the LDR output target.")
 
     def _create_buffers(self):
         """Create buffers for storing data."""
@@ -506,7 +537,27 @@ class Camera(SensorBase):
         self._data.pos_w = torch.zeros((self._view.count, 3), device=self._device)
         self._data.quat_w_world = torch.zeros((self._view.count, 4), device=self._device)
         self._update_poses(self._ALL_INDICES)
-        self._renderer.set_outputs(self._render_data, self._data.output)
+        self._renderer_output_data = dict(self._data.output)
+        if self._isp_pipeline is not None:
+            self._isp_pipeline.allocate_hdr_buffer(
+                self._renderer_output_data,
+                RenderBufferKind.RGB_HDR,
+                specs.get(RenderBufferKind.RGB_HDR),
+                batch=self._view.count,
+                height=self.cfg.height,
+                width=self.cfg.width,
+                device=self._device,
+                renderer_name=type(self._renderer).__name__,
+            )
+        self._renderer.set_outputs(self._render_data, self._renderer_output_data)
+
+    def _apply_isp_if_needed(self) -> None:
+        """Apply the wrapper-side ISP once at the IsaacLab camera wrapper boundary."""
+        if self._isp_pipeline is None or self._renderer_output_data is None:
+            return
+        hdr_color = self._renderer_output_data[str(RenderBufferKind.RGB_HDR)]
+        rgba = self._data.output[str(RenderBufferKind.RGBA)]
+        self._isp_pipeline.apply(hdr_color, rgba)
 
     def _update_intrinsic_matrices(self, env_ids: Sequence[int]):
         """Compute camera's matrix of intrinsic parameters.

@@ -14,6 +14,8 @@ from isaaclab.sim import FisheyeCameraCfg, PinholeCameraCfg
 from isaaclab.utils import configclass
 
 from ..sensor_base_cfg import SensorBaseCfg
+from .camera_isp import CameraISPMode
+from .camera_ppisp import CameraPPISPCfg
 
 if TYPE_CHECKING:
     from .camera import Camera
@@ -191,6 +193,9 @@ class CameraCfg(SensorBaseCfg):
 
     renderer_cfg: RendererCfg = field(default_factory=RendererCfg)
     """Renderer configuration for camera sensor."""
+
+    isp_cfg: CameraPPISPCfg | CameraISPMode | None = CameraISPMode.AUTO_ANY
+    """Wrapper-side ISP applied after the renderer produces HDR output."""
 
     def __post_init__(self):
         """Forward deprecated RTX-flavored fields onto :attr:`renderer_cfg`.

@@ -94,6 +94,24 @@ class IsaacRtxRenderer(BaseRenderer):
         ensure_rtx_hydra_engine_attached()
         # ``/isaaclab/render/rtx_sensors`` is owned by ``Camera.__init__`` (must be set pre-``sim.reset()``).
 
+    def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
+        """Apply RTX-specific USD overrides on the resolved camera prims.
+
+        When a wrapper-side ISP is configured, pins ``exposure:*`` to neutral
+        and applies ``OmniRtxCameraExposureAPI_1`` so RTX's physical-camera
+        exposure model does not compound on top of the ISP. Without an ISP,
+        the camera prim's authored exposure is left alone — RTX's own
+        physical-camera model is the ISP authority. Delegates to
+        :func:`~isaaclab_physx.renderers.isaac_rtx_renderer_isp.apply_isp_camera_overrides`,
+        which lives in a Kit-free module so the implementation can be
+        unit-tested without booting Isaac Sim.
+        """
+        if spec.cfg.isp_cfg is None:
+            return
+        from .isaac_rtx_renderer_isp import apply_isp_camera_overrides
+
+        apply_isp_camera_overrides(stage, list(spec.camera_prim_paths))
+
     def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
         """Publish the per-output Replicator layout this RTX backend writes.
 
@@ -109,6 +127,7 @@ class IsaacRtxRenderer(BaseRenderer):
             # ``Camera`` aliases ``rgb`` as a view into ``rgba`` storage.
             RenderBufferKind.RGBA: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.RGB: RenderBufferSpec(3, torch.uint8),
+            RenderBufferKind.RGB_HDR: RenderBufferSpec(3, torch.float32),
             RenderBufferKind.DEPTH: RenderBufferSpec(1, torch.float32),
             RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, torch.float32),
             RenderBufferKind.DISTANCE_TO_CAMERA: RenderBufferSpec(1, torch.float32),
@@ -211,8 +230,19 @@ class IsaacRtxRenderer(BaseRenderer):
         annotators = {}
         for annotator_type in spec.cfg.data_types:
             if annotator_type == "rgba" or annotator_type == "rgb":
-                annotator = rep.AnnotatorRegistry.get_annotator("rgb", device=spec.device, do_array_copy=False)
-                annotators["rgba"] = annotator
+                if spec.cfg.isp_cfg is not None:
+                    if str(RenderBufferKind.RGB_HDR) not in annotators:
+                        annotator = rep.AnnotatorRegistry.get_annotator(
+                            "HdrColor", device=spec.device, do_array_copy=False
+                        )
+                        annotators[str(RenderBufferKind.RGB_HDR)] = annotator
+                else:
+                    annotator = rep.AnnotatorRegistry.get_annotator("rgb", device=spec.device, do_array_copy=False)
+                    annotators["rgba"] = annotator
+            elif annotator_type == str(RenderBufferKind.RGB_HDR):
+                if str(RenderBufferKind.RGB_HDR) not in annotators:
+                    annotator = rep.AnnotatorRegistry.get_annotator("HdrColor", device=spec.device, do_array_copy=False)
+                    annotators[str(RenderBufferKind.RGB_HDR)] = annotator
             elif annotator_type == "albedo":
                 # TODO: this is a temporary solution because replicator has not exposed the annotator yet
                 # once it's exposed, we can remove this
@@ -362,6 +392,8 @@ class IsaacRtxRenderer(BaseRenderer):
             if data_type == "normals":
                 tiled_data_buffer = tiled_data_buffer[:, :, :3].contiguous()
             if data_type in SIMPLE_SHADING_MODES:
+                tiled_data_buffer = tiled_data_buffer[:, :, :3].contiguous()
+            if data_type == RenderBufferKind.RGB_HDR:
                 tiled_data_buffer = tiled_data_buffer[:, :, :3].contiguous()
 
             wp.launch(

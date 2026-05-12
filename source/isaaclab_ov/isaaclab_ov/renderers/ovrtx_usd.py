@@ -19,20 +19,39 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def get_render_var_config(data_types: list[str]) -> tuple[str, str, str]:
-    """Return (render_var_path, render_var_name, source_name) from data_types."""
+def get_render_var_configs(data_types: list[str]) -> list[tuple[str, str, str]]:
+    """Return render var configs needed for the requested data types.
+
+    Each entry is ``(render_var_path, render_var_name, source_name)``.
+    """
+    data_types = data_types if data_types else ["rgb"]
+    render_vars: list[tuple[str, str, str]] = []
+
     use_depth = any(dt in ["depth", "distance_to_image_plane", "distance_to_camera"] for dt in data_types)
     use_albedo = "albedo" in data_types
     use_semantic = "semantic_segmentation" in data_types
-    use_rgb = any(dt in ["rgb", "rgba"] for dt in data_types)
+    use_hdr = "rgb_hdr" in data_types
+    use_ldr = any(dt in ["rgb", "rgba"] or dt.startswith("simple_shading_") for dt in data_types)
 
-    if use_depth and not (use_rgb or use_albedo or use_semantic):
-        return "/Render/Vars/depth", "depth", "DistanceToImagePlaneSD"
-    if use_albedo and not (use_rgb or use_semantic):
-        return "/Render/Vars/albedo", "albedo", "DiffuseAlbedoSD"
-    if use_semantic and not (use_rgb or use_albedo):
-        return "/Render/Vars/semantic", "semantic", "SemanticSegmentation"
-    return "/Render/Vars/LdrColor", "LdrColor", "LdrColor"
+    if use_ldr:
+        render_vars.append(("/Render/Vars/LdrColor", "LdrColor", "LdrColor"))
+    if use_hdr:
+        render_vars.append(("/Render/Vars/HdrColor", "HdrColor", "HdrColor"))
+    if use_depth:
+        render_vars.append(("/Render/Vars/depth", "depth", "DistanceToImagePlaneSD"))
+    if use_albedo:
+        render_vars.append(("/Render/Vars/albedo", "albedo", "DiffuseAlbedoSD"))
+    if use_semantic:
+        render_vars.append(("/Render/Vars/semantic", "semantic", "SemanticSegmentation"))
+
+    if not render_vars:
+        render_vars.append(("/Render/Vars/LdrColor", "LdrColor", "LdrColor"))
+    return render_vars
+
+
+def get_render_var_config(data_types: list[str]) -> tuple[str, str, str]:
+    """Return (render_var_path, render_var_name, source_name) from data_types."""
+    return get_render_var_configs(data_types)[0]
 
 
 def build_render_scope_usd(
@@ -44,6 +63,7 @@ def build_render_scope_usd(
     tiled_width: int,
     tiled_height: int,
     minimal_mode: int | None = None,
+    render_var_configs: list[tuple[str, str, str]] | None = None,
 ) -> str:
     """Build the Render scope USD string (def Scope Render, RenderProduct, Vars).
 
@@ -56,6 +76,7 @@ def build_render_scope_usd(
         tiled_width: Width of the tiled image.
         tiled_height: Height of the tiled image.
         minimal_mode: RTX minimal mode. None if not requested. Valid values are 1, 2, 3.
+        render_var_configs: Render variables to author. Uses the single render var arguments if not provided.
 
     Returns:
         The USD string for the render scope.
@@ -71,6 +92,16 @@ def build_render_scope_usd(
         ]
 
     render_mode_block = "\n        ".join(render_mode_lines)
+    if render_var_configs is None:
+        render_var_configs = [(render_var_path, render_var_name, source_name)]
+    ordered_vars = ", ".join(f"<{path}>" for path, _, _ in render_var_configs)
+    render_var_defs = "\n".join(
+        f'''        def RenderVar "{name}"
+        {{
+            uniform string sourceName = "{source}"
+        }}'''
+        for _, name, source in render_var_configs
+    )
 
     return f'''
 def Scope "Render"
@@ -83,16 +114,13 @@ def Scope "Render"
         float omni:rtx:rt:ambientLight:intensity = 1.0
         {render_mode_block}
         token[] omni:rtx:waitForEvents = ["AllLoadingFinished", "OnlyOnFirstRequest"]
-        rel orderedVars = <{render_var_path}>
+        rel orderedVars = [{ordered_vars}]
         uniform int2 resolution = ({tiled_width}, {tiled_height})
     }}
 
     def "Vars"
     {{
-        def RenderVar "{render_var_name}"
-        {{
-            uniform string sourceName = "{source_name}"
-        }}
+{render_var_defs}
     }}
 }}
 '''
@@ -140,7 +168,8 @@ def inject_cameras_into_usd(
     render_product_name = "RenderProduct"
     render_product_path = f"/Render/{render_product_name}"
 
-    render_var_path, render_var_name, source_name = get_render_var_config(data_types)
+    render_var_configs = get_render_var_configs(data_types)
+    render_var_path, render_var_name, source_name = render_var_configs[0]
 
     camera_content = build_render_scope_usd(
         camera_paths,
@@ -151,6 +180,7 @@ def inject_cameras_into_usd(
         tiled_width,
         tiled_height,
         minimal_mode,
+        render_var_configs,
     )
     combined_usd = original_usd.rstrip() + "\n\n" + camera_content
 

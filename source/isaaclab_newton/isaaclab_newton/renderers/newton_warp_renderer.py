@@ -36,6 +36,7 @@ class RenderData:
     @dataclass
     class CameraOutputs:
         color_image: wp.array(dtype=wp.uint32, ndim=4) = None
+        hdr_color_image: wp.array(dtype=wp.vec3f, ndim=4) = None
         albedo_image: wp.array(dtype=wp.uint32, ndim=4) = None
         depth_image: wp.array(dtype=wp.float32, ndim=4) = None
         normals_image: wp.array(dtype=wp.vec3f, ndim=4) = None
@@ -56,6 +57,8 @@ class RenderData:
         for output_name, tensor_data in output_data.items():
             if output_name == RenderBufferKind.RGBA:
                 self.outputs.color_image = self._from_torch(tensor_data, dtype=wp.uint32)
+            elif output_name == RenderBufferKind.RGB_HDR:
+                self.outputs.hdr_color_image = self._from_torch(tensor_data, dtype=wp.vec3f)
             elif output_name == RenderBufferKind.ALBEDO:
                 self.outputs.albedo_image = self._from_torch(tensor_data, dtype=wp.uint32)
             elif output_name == RenderBufferKind.DEPTH:
@@ -72,6 +75,8 @@ class RenderData:
     def get_output(self, output_name: str) -> wp.array:
         if output_name == RenderBufferKind.RGBA:
             return self.outputs.color_image
+        elif output_name == RenderBufferKind.RGB_HDR:
+            return self.outputs.hdr_color_image
         elif output_name == RenderBufferKind.ALBEDO:
             return self.outputs.albedo_image
         elif output_name == RenderBufferKind.DEPTH:
@@ -199,6 +204,7 @@ class NewtonWarpRenderer(BaseRenderer):
         return {
             RenderBufferKind.RGBA: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.RGB: RenderBufferSpec(3, torch.uint8),
+            RenderBufferKind.RGB_HDR: RenderBufferSpec(3, torch.float32),
             RenderBufferKind.ALBEDO: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.DEPTH: RenderBufferSpec(1, torch.float32),
             RenderBufferKind.NORMALS: RenderBufferSpec(3, torch.float32),
@@ -243,6 +249,7 @@ class NewtonWarpRenderer(BaseRenderer):
             render_data.camera_transforms,
             render_data.camera_rays,
             color_image=render_data.outputs.color_image,
+            hdr_color_image=render_data.outputs.hdr_color_image,
             albedo_image=render_data.outputs.albedo_image,
             depth_image=render_data.outputs.depth_image,
             normal_image=render_data.outputs.normals_image,

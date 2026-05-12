@@ -121,7 +121,7 @@ class Camera(SensorBase):
         # an explicit ``"rgb_hdr"`` in ``data_types`` also requires the
         # HDR-routing flag flipped on the RTX-bearing backends.
         require_hdr_output = "rgb_hdr" in self.cfg.data_types or self.cfg.isp_cfg is not None
-        
+
         # TODO(follow-up PR): move this flag flip out of Camera. The cleanest path is
         # an apply_pre_reset_settings() hook on RendererCfg (default no-op) that
         # IsaacRtxRendererCfg overrides to flip /isaaclab/render/rtx_sensors. The
@@ -140,9 +140,8 @@ class Camera(SensorBase):
 
             get_settings_manager().set_bool("/rtx/rtpt/gaussian/skipTonemapping/enabled", False)
             # FIXME: settings set_bool is a no-op for ovrtx
-            logger.error(
-                "OVRTX backend with PPISP/HDR /rtx/rtpt/gaussian/skipTonemapping/enabled to be false."
-            )
+            # warning only since it affects only ParticleField3DGaussianSplat scene
+            logger.warning("OVRTX backend with PPISP/HDR requires /rtx/rtpt/gaussian/skipTonemapping/enabled to be false.")
 
         # UsdGeom Camera prim for the sensor
         self._sensor_prims: list[UsdGeom.Camera] = list()
@@ -151,7 +150,6 @@ class Camera(SensorBase):
         # Renderer and render data — assigned in _initialize_impl.
         self._renderer: BaseRenderer | None = None
         self._render_data = None
-        self._renderer_output_data: dict[str, torch.Tensor] | None = None
 
     def __del__(self):
         """Unsubscribes from callbacks and cleans up renderer resources."""
@@ -536,8 +534,7 @@ class Camera(SensorBase):
         self._data.pos_w = torch.zeros((self._view.count, 3), device=self._device)
         self._data.quat_w_world = torch.zeros((self._view.count, 4), device=self._device)
         self._update_poses(self._ALL_INDICES)
-        self._renderer_output_data = dict(self._data.output)
-        self._renderer.set_outputs(self._render_data, self._renderer_output_data)
+        self._renderer.set_outputs(self._render_data, self._data.output)
 
     def _update_intrinsic_matrices(self, env_ids: Sequence[int]):
         """Compute camera's matrix of intrinsic parameters.

@@ -141,7 +141,9 @@ class Camera(SensorBase):
             get_settings_manager().set_bool("/rtx/rtpt/gaussian/skipTonemapping/enabled", False)
             # FIXME: settings set_bool is a no-op for ovrtx
             # warning only since it affects only ParticleField3DGaussianSplat scene
-            logger.warning("OVRTX backend with PPISP/HDR requires /rtx/rtpt/gaussian/skipTonemapping/enabled to be false.")
+            logger.warning(
+                "OVRTX backend with PPISP/HDR requires /rtx/rtpt/gaussian/skipTonemapping/enabled to be false."
+            )
 
         # UsdGeom Camera prim for the sensor
         self._sensor_prims: list[UsdGeom.Camera] = list()

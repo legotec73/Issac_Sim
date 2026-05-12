@@ -440,11 +440,17 @@ VALID_ISAACLAB_SUBMODULES: set[str] = {
     "newton",
     "ov",
     "physx",
+    "ppisp",
     "rl",
     "tasks",
     "teleop",
     "visualizers",
 }
+
+# Backends whose renderers depend on isaaclab_ppisp. When any of these is
+# selected via ``--install``, isaaclab_ppisp is auto-included so the bare-name
+# ``INSTALL_REQUIRES`` dep declared in each backend's setup.py resolves.
+_PPISP_DEPENDENT_BACKENDS: set[str] = {"newton", "ov", "physx"}
 
 # RL framework names accepted.
 # Passing one of these installs all extensions + that framework.
@@ -513,8 +519,16 @@ def _install_isaaclab_submodules(
         install_items.append(item)
 
     # Install order matters for local editable deps:
-    # packages like isaaclab_visualizers depend on the local isaaclab package.
-    install_items.sort(key=lambda item: (item.name != "isaaclab", item.name))
+    # packages like isaaclab_visualizers depend on the local isaaclab package,
+    # and isaaclab_newton / isaaclab_ov / isaaclab_physx depend on isaaclab_ppisp.
+    def _install_order_key(item):
+        if item.name == "isaaclab":
+            return (0, item.name)
+        if item.name == "isaaclab_ppisp":
+            return (1, item.name)
+        return (2, item.name)
+
+    install_items.sort(key=_install_order_key)
 
     pip_cmd = get_pip_command(python_exe)
     for item in install_items:
@@ -773,6 +787,9 @@ def command_install(install_type: str = "all") -> None:
                 if name == "newton" and "isaaclab_visualizers" not in isaaclab_submodules:
                     isaaclab_submodules.append("isaaclab_visualizers")
                     submodule_extras["isaaclab_visualizers"] = "[newton]"
+                # Auto-include isaaclab_ppisp for backends whose renderers depend on it.
+                if name in _PPISP_DEPENDENT_BACKENDS and "isaaclab_ppisp" not in isaaclab_submodules:
+                    isaaclab_submodules.append("isaaclab_ppisp")
             else:
                 valid = sorted(VALID_ISAACLAB_SUBMODULES) + sorted(VALID_RL_FRAMEWORKS) + ["isaacsim"]
                 print_warning(f"Unknown Isaac Lab submodule '{name}'. Valid values: {', '.join(valid)}. Skipping.")

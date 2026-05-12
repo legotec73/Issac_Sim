@@ -54,6 +54,7 @@ class RenderData:
 
     def set_outputs(self, output_data: dict[str, torch.Tensor]):
         for output_name, tensor_data in output_data.items():
+            tensor_data = tensor_data.torch if hasattr(tensor_data, "torch") else tensor_data
             if output_name == RenderBufferKind.RGBA:
                 self.outputs.color_image = self._from_torch(tensor_data, dtype=wp.uint32)
             elif output_name == RenderBufferKind.ALBEDO:
@@ -260,8 +261,8 @@ class NewtonWarpRenderer(BaseRenderer):
             image_data = render_data.get_output(output_name)
             if image_data is not None:
                 output_data = camera_data.output[output_name]
-                if image_data.ptr != output_data.data_ptr():
-                    wp.copy(wp.from_torch(output_data), image_data)
+                if image_data.ptr != output_data.warp.ptr:
+                    wp.copy(output_data.warp, image_data)
 
     def cleanup(self, render_data: RenderData | None):
         """Release resources. No-op for Newton Warp.

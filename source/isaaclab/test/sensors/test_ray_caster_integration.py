@@ -238,7 +238,7 @@ def test_multi_mesh_camera_set_intrinsic_matrices(sim_ground_camera):
     for _ in range(3):
         sim.step()
         camera.update(_DT)
-    output_before = camera.data.output["distance_to_camera"].clone()
+    output_before = camera.data.output["distance_to_camera"].torch.clone()
 
     # Change to a very different intrinsic matrix (different FOV)
     new_matrix = torch.tensor(
@@ -250,7 +250,7 @@ def test_multi_mesh_camera_set_intrinsic_matrices(sim_ground_camera):
     for _ in range(3):
         sim.step()
         camera.update(_DT)
-    output_after = camera.data.output["distance_to_camera"].clone()
+    output_after = camera.data.output["distance_to_camera"].torch.clone()
 
     assert not torch.allclose(output_before, output_after, atol=1e-3), (
         "MultiMeshRayCasterCamera: depth output must change after set_intrinsic_matrices; "
@@ -304,10 +304,10 @@ def test_multi_mesh_camera_d2ip_and_d2c_independent(sim_ground_camera):
     cam_d2ip.update(_DT)
     cam_d2c.update(_DT)
 
-    d2ip_joint = cam_joint.data.output["distance_to_image_plane"]
-    d2c_joint = cam_joint.data.output["distance_to_camera"]
-    d2ip_solo = cam_d2ip.data.output["distance_to_image_plane"]
-    d2c_solo = cam_d2c.data.output["distance_to_camera"]
+    d2ip_joint = cam_joint.data.output["distance_to_image_plane"].torch
+    d2c_joint = cam_joint.data.output["distance_to_camera"].torch
+    d2ip_solo = cam_d2ip.data.output["distance_to_image_plane"].torch
+    d2c_solo = cam_d2c.data.output["distance_to_camera"].torch
 
     # Joint camera must match solo cameras (clipping one must not corrupt the other)
     torch.testing.assert_close(d2ip_joint, d2ip_solo, atol=1e-5, rtol=1e-5)

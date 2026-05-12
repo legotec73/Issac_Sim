@@ -15,6 +15,7 @@ from pxr import UsdPhysics
 
 import isaaclab.sim as sim_utils
 from isaaclab.sensors.ray_caster.base_ray_caster import BaseRayCaster
+from isaaclab.sensors.ray_caster.kernels import copy_mesh_transforms_to_table_kernel
 
 from isaaclab_physx.physics import PhysxManager
 
@@ -163,20 +164,31 @@ class _PhysXRayCasterMixin:
                 continue
 
             transforms = view.get_transforms()
-            transforms_t = wp.to_torch(transforms) if isinstance(transforms, wp.array) else transforms
-            pos_w = transforms_t[:, 0:3]
-            ori_w = transforms_t[:, 3:7]
+            transforms_wp = (
+                transforms.view(wp.transformf)
+                if isinstance(transforms, wp.array)
+                else wp.from_torch(transforms.contiguous()).view(wp.transformf)
+            )
 
             view_count = view.count
             meshes_per_env = view_count
             if view_count != 1:
                 # PhysX views return a flat list across envs; the mesh table is indexed per env.
                 meshes_per_env = view_count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, meshes_per_env, 3)
-                ori_w = ori_w.view(self._num_envs, meshes_per_env, 4)
 
-            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = pos_w
-            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = ori_w
+            wp.launch(
+                copy_mesh_transforms_to_table_kernel,
+                dim=(self._num_envs, meshes_per_env),
+                inputs=[
+                    transforms_wp,
+                    int(meshes_per_env),
+                    int(mesh_idx),
+                    bool(view_count == 1),
+                    self._mesh_positions_w,
+                    self._mesh_orientations_w,
+                ],
+                device=self._device,
+            )
             mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
 
 

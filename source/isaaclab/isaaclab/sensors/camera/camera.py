@@ -26,6 +26,7 @@ from isaaclab.utils.math import (
     create_rotation_matrix_from_view,
     quat_from_matrix,
 )
+from isaaclab.utils.warp import ProxyArray
 
 from ..sensor_base import SensorBase
 from .camera_data import CameraData, RenderBufferKind
@@ -446,6 +447,10 @@ class Camera(SensorBase):
         else:
             renderer.render(self._render_data)
             renderer.read_output(self._render_data, self._data)
+        data = self._data
+        output = data.output if data is not None else None
+        if output is not None and "rgb" in output and "rgba" in output:
+            output["rgb"].torch.copy_(output["rgba"].torch[..., :3])
 
     """
     Private Helpers
@@ -501,12 +506,16 @@ class Camera(SensorBase):
         )
         # Camera-frame state (pose / intrinsics) is owned by the camera, not
         # the renderer: populate it on the freshly constructed ``CameraData``.
-        self._data.intrinsic_matrices = torch.zeros((self._view.count, 3, 3), device=self._device)
+        self._data.intrinsic_matrices = CameraData.allocate_proxy((self._view.count, 3, 3), torch.float32, self._device)
         self._update_intrinsic_matrices(self._ALL_INDICES)
-        self._data.pos_w = torch.zeros((self._view.count, 3), device=self._device)
-        self._data.quat_w_world = torch.zeros((self._view.count, 4), device=self._device)
+        self._data.pos_w = ProxyArray(wp.zeros((self._view.count,), dtype=wp.vec3f, device=self._device))
+        self._data.quat_w_world = ProxyArray(wp.zeros((self._view.count,), dtype=wp.quatf, device=self._device))
         self._update_poses(self._ALL_INDICES)
-        self._renderer.set_outputs(self._render_data, self._data.output)
+        output = self._data.output
+        self._renderer.set_outputs(
+            self._render_data,
+            {} if output is None else {name: buffer.torch for name, buffer in output.items()},
+        )
 
     def _update_intrinsic_matrices(self, env_ids: Sequence[int]):
         """Compute camera's matrix of intrinsic parameters.
@@ -534,11 +543,11 @@ class Camera(SensorBase):
             c_x = width * 0.5
             c_y = height * 0.5
             # create intrinsic matrix for depth linear
-            self._data.intrinsic_matrices[i, 0, 0] = f_x
-            self._data.intrinsic_matrices[i, 0, 2] = c_x
-            self._data.intrinsic_matrices[i, 1, 1] = f_y
-            self._data.intrinsic_matrices[i, 1, 2] = c_y
-            self._data.intrinsic_matrices[i, 2, 2] = 1
+            self._data.intrinsic_matrices.torch[i, 0, 0] = f_x
+            self._data.intrinsic_matrices.torch[i, 0, 2] = c_x
+            self._data.intrinsic_matrices.torch[i, 1, 1] = f_y
+            self._data.intrinsic_matrices.torch[i, 1, 2] = c_y
+            self._data.intrinsic_matrices.torch[i, 2, 2] = 1
 
     def _update_poses(self, env_ids: Sequence[int]):
         """Computes the pose of the camera in the world frame with ROS convention.
@@ -558,14 +567,17 @@ class Camera(SensorBase):
             env_ids = torch.tensor(env_ids, dtype=torch.int32, device=self._device)
         indices = wp.from_torch(env_ids.to(dtype=torch.int32), dtype=wp.int32) if env_ids is not None else None
         pos_w, quat_w = self._view.get_world_poses(indices)
-        self._data.pos_w[env_ids] = pos_w.torch
-        self._data.quat_w_world[env_ids] = convert_camera_frame_orientation_convention(
+        self._data.pos_w.torch[env_ids] = pos_w.torch
+        self._data.quat_w_world.torch[env_ids] = convert_camera_frame_orientation_convention(
             quat_w.torch, origin="opengl", target="world"
         )
         # notify renderer of updated poses (guarded in case called before initialization completes)
         if self._render_data is not None:
             self._renderer.update_camera(
-                self._render_data, self._data.pos_w, self._data.quat_w_world, self._data.intrinsic_matrices
+                self._render_data,
+                self._data.pos_w.torch,
+                self._data.quat_w_world.torch,
+                self._data.intrinsic_matrices.torch,
             )
 
     """

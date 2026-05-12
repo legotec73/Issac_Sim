@@ -158,11 +158,11 @@ def test_camera_data_allocates_supported_subset_and_aliases_rgb():
     )
 
     assert set(data.output.keys()) == {"rgba", "rgb", "depth"}
-    assert data.output["rgba"].shape == (2, 8, 16, 4)
-    assert data.output["rgba"].dtype == torch.uint8
-    assert data.output["depth"].shape == (2, 8, 16, 1)
-    assert data.output["depth"].dtype == torch.float32
-    assert data.output["rgb"].data_ptr() == data.output["rgba"].data_ptr()
+    assert data.output["rgba"].torch.shape == (2, 8, 16, 4)
+    assert data.output["rgba"].torch.dtype == torch.uint8
+    assert data.output["depth"].torch.shape == (2, 8, 16, 1)
+    assert data.output["depth"].torch.dtype == torch.float32
+    assert data.output["rgb"].torch.data_ptr() == data.output["rgba"].torch.data_ptr()
     assert data.image_shape == (8, 16)
     assert data.info == {"rgba": None, "rgb": None, "depth": None}
 
@@ -206,10 +206,10 @@ def test_camera_data_segmentation_dtype_follows_supported_spec():
         data_types=cfg.data_types, height=4, width=4, num_views=1, device="cpu", supported_specs=colorized_specs
     )
 
-    assert raw.output["instance_segmentation_fast"].dtype == torch.int32
-    assert raw.output["instance_segmentation_fast"].shape == (1, 4, 4, 1)
-    assert colorized.output["instance_segmentation_fast"].dtype == torch.uint8
-    assert colorized.output["instance_segmentation_fast"].shape == (1, 4, 4, 4)
+    assert raw.output["instance_segmentation_fast"].torch.dtype == torch.int32
+    assert raw.output["instance_segmentation_fast"].torch.shape == (1, 4, 4, 1)
+    assert colorized.output["instance_segmentation_fast"].torch.dtype == torch.uint8
+    assert colorized.output["instance_segmentation_fast"].torch.shape == (1, 4, 4, 4)
 
 
 def test_camera_data_allocate_raises_on_unknown_name():

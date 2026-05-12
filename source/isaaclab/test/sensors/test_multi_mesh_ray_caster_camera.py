@@ -124,7 +124,7 @@ def test_camera_init_offset(setup_simulation, convention, quat):
     camera.update(dt)
 
     # check that transform is set correctly
-    np.testing.assert_allclose(camera.data.pos_w[0].cpu().numpy(), cam_cfg_offset.offset.pos)
+    np.testing.assert_allclose(camera.data.pos_w.torch[0].cpu().numpy(), cam_cfg_offset.offset.pos)
 
     del camera
 
@@ -141,11 +141,11 @@ def test_camera_init(setup_simulation):
     # Check if camera is initialized
     assert camera.is_initialized
     # Check buffers that exists and have correct shapes
-    assert camera.data.pos_w.shape == (1, 3)
-    assert camera.data.quat_w_ros.shape == (1, 4)
-    assert camera.data.quat_w_world.shape == (1, 4)
-    assert camera.data.quat_w_opengl.shape == (1, 4)
-    assert camera.data.intrinsic_matrices.shape == (1, 3, 3)
+    assert camera.data.pos_w.torch.shape == (1, 3)
+    assert camera.data.quat_w_ros.torch.shape == (1, 4)
+    assert camera.data.quat_w_world.torch.shape == (1, 4)
+    assert camera.data.quat_w_opengl.torch.shape == (1, 4)
+    assert camera.data.intrinsic_matrices.torch.shape == (1, 3, 3)
     assert camera.data.image_shape == (camera_cfg.pattern_cfg.height, camera_cfg.pattern_cfg.width)
     assert camera.data.info == {camera_cfg.data_types[0]: None}
     # Simulate physics
@@ -187,7 +187,7 @@ def test_camera_init_intrinsic_matrix(setup_simulation):
     camera_1 = MultiMeshRayCasterCamera(cfg=camera_cfg)
     # get intrinsic matrix
     sim.reset()
-    intrinsic_matrix = camera_1.data.intrinsic_matrices[0].cpu().flatten().tolist()
+    intrinsic_matrix = camera_1.data.intrinsic_matrices.torch[0].cpu().flatten().tolist()
 
     # initialize from intrinsic matrix
     intrinsic_camera_cfg = MultiMeshRayCasterCameraCfg(
@@ -216,13 +216,13 @@ def test_camera_init_intrinsic_matrix(setup_simulation):
 
     # check image data
     torch.testing.assert_close(
-        camera_1.data.output["distance_to_image_plane"],
-        camera_2.data.output["distance_to_image_plane"],
+        camera_1.data.output["distance_to_image_plane"].torch,
+        camera_2.data.output["distance_to_image_plane"].torch,
     )
     # check that both intrinsic matrices are the same
     torch.testing.assert_close(
-        camera_1.data.intrinsic_matrices[0],
-        camera_2.data.intrinsic_matrices[0],
+        camera_1.data.intrinsic_matrices.torch[0],
+        camera_2.data.intrinsic_matrices.torch[0],
     )
 
     del camera_1, camera_2
@@ -281,8 +281,8 @@ def test_camera_set_world_poses(setup_simulation):
     camera.set_world_poses(position.clone(), orientation.clone(), convention="world")
 
     # check if transform correctly set in output
-    torch.testing.assert_close(camera.data.pos_w, position)
-    torch.testing.assert_close(camera.data.quat_w_world, orientation)
+    torch.testing.assert_close(camera.data.pos_w.torch, position)
+    torch.testing.assert_close(camera.data.quat_w_world.torch, orientation)
 
     del camera
 
@@ -304,8 +304,8 @@ def test_camera_set_world_poses_from_view(setup_simulation):
     camera.set_world_poses_from_view(eyes.clone(), targets.clone())
 
     # check if transform correctly set in output
-    torch.testing.assert_close(camera.data.pos_w, eyes)
-    torch.testing.assert_close(camera.data.quat_w_ros, quat_ros_gt)
+    torch.testing.assert_close(camera.data.pos_w.torch, eyes)
+    torch.testing.assert_close(camera.data.quat_w_ros.torch, quat_ros_gt)
 
     del camera
 
@@ -334,7 +334,7 @@ def test_intrinsic_matrix(setup_simulation, height, width):
         # update camera
         camera.update(dt)
         # Check that matrix is correct
-        torch.testing.assert_close(rs_intrinsic_matrix, camera.data.intrinsic_matrices)
+        torch.testing.assert_close(rs_intrinsic_matrix, camera.data.intrinsic_matrices.torch)
 
     del camera
 
@@ -405,8 +405,8 @@ def test_output_equal_to_usdcamera(setup_simulation, data_types):
 
     # check the intrinsic matrices
     torch.testing.assert_close(
-        camera_usd.data.intrinsic_matrices,
-        camera_warp.data.intrinsic_matrices,
+        camera_usd.data.intrinsic_matrices.torch,
+        camera_warp.data.intrinsic_matrices.torch,
     )
 
     # check the apertures
@@ -420,23 +420,23 @@ def test_output_equal_to_usdcamera(setup_simulation, data_types):
         if data_type in camera_usd.data.output and data_type in camera_warp.data.output:
             if data_type == "distance_to_camera" or data_type == "distance_to_image_plane":
                 torch.testing.assert_close(
-                    camera_usd.data.output[data_type],
-                    camera_warp.data.output[data_type],
+                    camera_usd.data.output[data_type].torch,
+                    camera_warp.data.output[data_type].torch,
                     atol=5e-5,
                     rtol=5e-6,
                 )
             elif data_type == "normals":
                 # NOTE: floating point issues of ~1e-5, so using atol and rtol in this case
                 torch.testing.assert_close(
-                    camera_usd.data.output[data_type][..., :3],
-                    camera_warp.data.output[data_type],
+                    camera_usd.data.output[data_type].torch[..., :3],
+                    camera_warp.data.output[data_type].torch,
                     rtol=1e-5,
                     atol=1e-4,
                 )
             else:
                 torch.testing.assert_close(
-                    camera_usd.data.output[data_type],
-                    camera_warp.data.output[data_type],
+                    camera_usd.data.output[data_type].torch,
+                    camera_warp.data.output[data_type].torch,
                 )
 
     del camera_usd, camera_warp
@@ -584,13 +584,14 @@ def test_depth_output_equal_to_usd_camera_heterogeneous_scene(setup_simulation):
     camera_usd.update(dt)
     camera_warp.update(dt)
 
-    ray_depth = camera_warp.data.output["distance_to_image_plane"]
-    usd_depth = camera_usd.data.output["distance_to_image_plane"]
+    ray_depth = camera_warp.data.output["distance_to_image_plane"].torch
+    usd_depth = camera_usd.data.output["distance_to_image_plane"].torch
     assert ray_depth.shape == (num_envs, height, width, 1)
     assert usd_depth.shape == ray_depth.shape
     depth_diff = (ray_depth - usd_depth).abs()
-    mesh_ids = getattr(camera_warp.data, "image_mesh_ids", None)
-    assert mesh_ids is not None
+    mesh_ids_proxy = getattr(camera_warp.data, "image_mesh_ids", None)
+    assert mesh_ids_proxy is not None
+    mesh_ids = mesh_ids_proxy.torch
     assert torch.any(mesh_ids == MESH_ID_OBJECT), "Expected object pixels in the heterogeneous scene"
     assert torch.any(mesh_ids >= MESH_ID_ROBOT_MIN), "Expected robot pixels in the heterogeneous scene"
 
@@ -672,14 +673,14 @@ def test_output_equal_to_usdcamera_offset(setup_simulation):
 
     # check image data
     torch.testing.assert_close(
-        camera_usd.data.output["distance_to_image_plane"],
-        camera_warp.data.output["distance_to_image_plane"],
+        camera_usd.data.output["distance_to_image_plane"].torch,
+        camera_warp.data.output["distance_to_image_plane"].torch,
         atol=5e-5,
         rtol=5e-6,
     )
     torch.testing.assert_close(
-        camera_usd.data.output["distance_to_camera"],
-        camera_warp.data.output["distance_to_camera"],
+        camera_usd.data.output["distance_to_camera"].torch,
+        camera_warp.data.output["distance_to_camera"].torch,
         atol=5e-5,
         rtol=5e-6,
     )
@@ -687,8 +688,8 @@ def test_output_equal_to_usdcamera_offset(setup_simulation):
     # check normals
     # NOTE: floating point issues of ~1e-5, so using atol and rtol in this case
     torch.testing.assert_close(
-        camera_usd.data.output["normals"][..., :3],
-        camera_warp.data.output["normals"],
+        camera_usd.data.output["normals"].torch[..., :3],
+        camera_warp.data.output["normals"].torch,
         rtol=1e-5,
         atol=1e-4,
     )
@@ -763,19 +764,19 @@ def test_output_equal_to_usdcamera_prim_offset(setup_simulation):
     camera_warp.update(dt)
 
     # check if pos and orientation are correct
-    torch.testing.assert_close(camera_warp.data.pos_w[0], camera_usd.data.pos_w[0])
-    torch.testing.assert_close(camera_warp.data.quat_w_ros[0], camera_usd.data.quat_w_ros[0])
+    torch.testing.assert_close(camera_warp.data.pos_w.torch[0], camera_usd.data.pos_w.torch[0])
+    torch.testing.assert_close(camera_warp.data.quat_w_ros.torch[0], camera_usd.data.quat_w_ros.torch[0])
 
     # check image data
     torch.testing.assert_close(
-        camera_usd.data.output["distance_to_image_plane"],
-        camera_warp.data.output["distance_to_image_plane"],
+        camera_usd.data.output["distance_to_image_plane"].torch,
+        camera_warp.data.output["distance_to_image_plane"].torch,
         atol=5e-5,
         rtol=5e-6,
     )
     torch.testing.assert_close(
-        camera_usd.data.output["distance_to_camera"],
-        camera_warp.data.output["distance_to_camera"],
+        camera_usd.data.output["distance_to_camera"].torch,
+        camera_warp.data.output["distance_to_camera"].torch,
         rtol=4e-6,
         atol=2e-5,
     )
@@ -783,8 +784,8 @@ def test_output_equal_to_usdcamera_prim_offset(setup_simulation):
     # check normals
     # NOTE: floating point issues of ~1e-5, so using atol and rtol in this case
     torch.testing.assert_close(
-        camera_usd.data.output["normals"][..., :3],
-        camera_warp.data.output["normals"],
+        camera_usd.data.output["normals"].torch[..., :3],
+        camera_warp.data.output["normals"].torch,
         rtol=1e-5,
         atol=1e-4,
     )
@@ -856,15 +857,17 @@ def test_output_equal_to_usd_camera_intrinsics(setup_simulation, height, width):
     camera_warp.update(dt)
 
     # filter nan and inf from output
-    cam_warp_output = camera_warp.data.output["distance_to_image_plane"].clone()
-    cam_usd_output = camera_usd.data.output["distance_to_image_plane"].clone()
+    cam_warp_output = camera_warp.data.output["distance_to_image_plane"].torch.clone()
+    cam_usd_output = camera_usd.data.output["distance_to_image_plane"].torch.clone()
     cam_warp_output[torch.isnan(cam_warp_output)] = 0
     cam_warp_output[torch.isinf(cam_warp_output)] = 0
     cam_usd_output[torch.isnan(cam_usd_output)] = 0
     cam_usd_output[torch.isinf(cam_usd_output)] = 0
 
     # check that both have the same intrinsic matrices
-    torch.testing.assert_close(camera_warp.data.intrinsic_matrices[0], camera_usd.data.intrinsic_matrices[0])
+    torch.testing.assert_close(
+        camera_warp.data.intrinsic_matrices.torch[0], camera_usd.data.intrinsic_matrices.torch[0]
+    )
 
     # check the apertures
     torch.testing.assert_close(
@@ -957,8 +960,8 @@ def test_output_equal_to_usd_camera_when_intrinsics_set(setup_simulation):
 
     # check image data
     torch.testing.assert_close(
-        camera_usd.data.output["distance_to_camera"],
-        camera_warp.data.output["distance_to_camera"],
+        camera_usd.data.output["distance_to_camera"].torch,
+        camera_warp.data.output["distance_to_camera"].torch,
         rtol=5e-3,
         atol=1e-4,
     )
@@ -979,8 +982,8 @@ def test_image_mesh_ids_identifies_hit_mesh(setup_simulation):
     sim.reset()
     camera.update(dt)
 
-    mesh_ids = camera.data.image_mesh_ids  # shape (N, H, W, 1), dtype torch.int16
-    assert mesh_ids is not None, "image_mesh_ids should not be None when update_mesh_ids=True"
+    assert camera.data.image_mesh_ids is not None, "image_mesh_ids should not be None when update_mesh_ids=True"
+    mesh_ids = camera.data.image_mesh_ids.torch  # shape (N, H, W, 1), dtype torch.int16
     assert mesh_ids.shape[-1] == 1
     assert mesh_ids.dtype == torch.int16
 
@@ -988,7 +991,7 @@ def test_image_mesh_ids_identifies_hit_mesh(setup_simulation):
     # (the default), which leaves missed rays at the Warp-kernel fill value of inf.
     # Under "max" clipping, missed rays would be clamped to a finite max_distance, making
     # the inf comparison incorrect.
-    hit_mask = camera.data.output["distance_to_camera"][0, :, :, 0] < float("inf")
+    hit_mask = camera.data.output["distance_to_camera"].torch[0, :, :, 0] < float("inf")
     assert hit_mask.any(), "Expected at least some rays to hit the ground plane"
 
     # All hits against the single registered mesh must carry the ground mesh id.

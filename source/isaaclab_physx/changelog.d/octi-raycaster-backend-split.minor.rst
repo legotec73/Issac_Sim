@@ -22,3 +22,5 @@ Fixed
   which regressed in #5179; the new backend reads body pose directly from
   PhysX. The same fix applies to tracked target meshes
   (``track_mesh_transforms=True``) parented under rigid bodies.
+* Fixed PhysX tracked target mesh updates to write directly into Warp mesh
+  pose tables instead of staging through torch views.

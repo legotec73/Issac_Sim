@@ -11,15 +11,23 @@ import torch
 import warp as wp
 
 import isaaclab.utils.math as math_utils
+from isaaclab.utils.warp import ProxyArray
 from isaaclab.utils.warp import kernels as warp_kernels
 
 from .base_multi_mesh_ray_caster import BaseMultiMeshRayCaster
 from .base_ray_caster_camera import BaseRayCasterCamera
 from .kernels import (
+    ALIGNMENT_BASE,
     CAMERA_RAYCAST_MAX_DIST,
+    apply_depth_clipping_masked_kernel,
     compute_distance_to_image_plane_masked_kernel,
+    copy_float2d_to_image1_masked_kernel,
+    copy_int16_2d_to_image1_masked_kernel,
+    copy_vec3_2d_to_image3_masked_kernel,
     fill_float2d_masked_kernel,
     fill_vec3_inf_kernel,
+    increment_frame_masked_kernel,
+    update_ray_caster_kernel,
 )
 from .multi_mesh_ray_caster_camera_data import MultiMeshRayCasterCameraData
 
@@ -81,8 +89,8 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
 
     def _create_buffers(self):
         super()._create_buffers()
-        self._data.image_mesh_ids = torch.zeros(
-            self._num_envs, *self.image_shape, 1, device=self.device, dtype=torch.int16
+        self._data.image_mesh_ids = ProxyArray(
+            wp.zeros((self._num_envs, *self.image_shape, 1), dtype=wp.int16, device=self.device)
         )
 
     def _initialize_rays_impl(self):
@@ -97,6 +105,7 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
         # Camera-specific bookkeeping buffers
         self._ALL_INDICES = torch.arange(self._view.count, device=self._device, dtype=torch.long)
         self._frame = torch.zeros(self._view.count, device=self._device, dtype=torch.long)
+        self._frame_wp = wp.from_torch(self._frame, dtype=wp.int64)
 
         # Build camera output buffers (intrinsics, image data, etc.)
         self._create_buffers()
@@ -104,13 +113,17 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
 
         # Compute local ray starts/directions from the camera pattern (torch, init-time only)
         ray_starts_local, ray_directions_local = self.cfg.pattern_cfg.func(
-            self.cfg.pattern_cfg, self._data.intrinsic_matrices, self._device
+            self.cfg.pattern_cfg, self._data.intrinsic_matrices.torch, self._device
         )
         self.num_rays = ray_directions_local.shape[1]
 
-        # Store local (sensor-frame) ray arrays as torch tensors for per-env camera-convention rotation
+        # Store local (sensor-frame) ray arrays for compatibility and Warp kernel dispatch.
         self.ray_starts = ray_starts_local
         self.ray_directions = ray_directions_local
+        self._ray_starts_contiguous = ray_starts_local.contiguous()
+        self._ray_directions_contiguous = ray_directions_local.contiguous()
+        self._ray_starts_local = wp.from_torch(self._ray_starts_contiguous, dtype=wp.vec3f)
+        self._ray_directions_local = wp.from_torch(self._ray_directions_contiguous, dtype=wp.vec3f)
 
         # Camera-frame offset: convert from cfg convention to world convention
         quat_offset = math_utils.convert_camera_frame_orientation_convention(
@@ -118,16 +131,20 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
             origin=self.cfg.offset.convention,
             target="world",
         )
-        self._offset_quat = quat_offset.repeat(self._view.count, 1)
-        self._offset_pos = torch.tensor(list(self.cfg.offset.pos), device=self._device).repeat(self._view.count, 1)
+        self._offset_pos_wp = wp.zeros(self._view.count, dtype=wp.vec3f, device=self._device)
+        self._offset_quat_wp = wp.zeros(self._view.count, dtype=wp.quatf, device=self._device)
+        self._offset_pos = wp.to_torch(self._offset_pos_wp)
+        self._offset_quat = wp.to_torch(self._offset_quat_wp)
+        self._offset_quat[:] = quat_offset
+        self._offset_pos[:] = torch.tensor(list(self.cfg.offset.pos), device=self._device)
+        self._drift = wp.zeros(self._view.count, dtype=wp.vec3f, device=self._device)
+        self._ray_cast_drift = wp.zeros(self._view.count, dtype=wp.vec3f, device=self._device)
 
-        # Camera pose buffers (torch, part of CameraData)
-        self._data.pos_w = torch.zeros(self._view.count, 3, device=self._device)
-        self._data.quat_w_world = torch.zeros(self._view.count, 4, device=self._device)
-        # Warp-backed camera orientation buffer for warp kernel calls;
-        # updated from self._data.quat_w_world in _update_ray_infos.
+        # Camera pose buffers are Warp-owned and surfaced through CameraData ProxyArrays.
+        self._pos_w_wp = wp.zeros(self._view.count, dtype=wp.vec3f, device=self._device)
         self._quat_w_wp = wp.zeros(self._view.count, dtype=wp.quatf, device=self._device)
-        self._quat_w_wp_torch = wp.to_torch(self._quat_w_wp)
+        self._data.pos_w = ProxyArray(self._pos_w_wp)
+        self._data.quat_w_world = ProxyArray(self._quat_w_wp)
 
         # Warp buffer for distance_to_image_plane output (if requested)
         if "distance_to_image_plane" in self.cfg.data_types:
@@ -135,17 +152,13 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
                 (self._view.count, self.num_rays), dtype=wp.float32, device=self._device
             )
 
-        # World-frame ray buffers: allocate as warp arrays first, then create zero-copy torch views.
-        # Keeping warp arrays as primary storage avoids lifetime issues when passing to kernels.
+        # World-frame ray buffers.
         self._ray_starts_w = wp.zeros((self._view.count, self.num_rays), dtype=wp.vec3f, device=self._device)
         self._ray_directions_w = wp.zeros((self._view.count, self.num_rays), dtype=wp.vec3f, device=self._device)
-        # Zero-copy torch views used for indexing and post-processing
-        self._ray_starts_w_torch = wp.to_torch(self._ray_starts_w)
-        self._ray_directions_w_torch = wp.to_torch(self._ray_directions_w)
 
-        # Ray hit positions as a warp array; expose a torch view for debug visualisation
+        # Ray hit positions as a warp array; expose a ProxyArray for debug visualisation.
         self._ray_hits_w_cam = wp.zeros((self._view.count, self.num_rays), dtype=wp.vec3f, device=self._device)
-        self.ray_hits_w = wp.to_torch(self._ray_hits_w_cam)
+        self.ray_hits_w = ProxyArray(self._ray_hits_w_cam)
 
         # Per-ray closest-hit distance for atomic_min across meshes
         self._ray_distance_cam_w = wp.zeros((self._view.count, self.num_rays), dtype=wp.float32, device=self._device)
@@ -156,7 +169,6 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
         # Mesh-id buffers from MultiMeshRayCaster._initialize_rays_impl
         if self.cfg.update_mesh_ids:
             self._ray_mesh_id_w = wp.zeros((self._view.count, self.num_rays), dtype=wp.int16, device=self._device)
-            self._data.ray_mesh_ids = wp.to_torch(self._ray_mesh_id_w).unsqueeze(-1)
         else:
             self._ray_mesh_id_w = wp.empty((1, 1), dtype=wp.int16, device=self._device)
 
@@ -169,47 +181,41 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
         Args:
             env_mask: Boolean mask selecting which environments to update. Shape is (num_envs,).
         """
-        env_ids = wp.to_torch(env_mask).nonzero(as_tuple=False).squeeze(-1)
-        if len(env_ids) == 0:
-            return
-
-        # Compute camera world poses by composing view pose with sensor offset
-        indices = wp.from_torch(env_ids.to(dtype=torch.int32), dtype=wp.int32)
-        pos_w, quat_w = self._view.get_world_poses(indices)
-        pos_w, quat_w = pos_w.torch, quat_w.torch
-        pos_w, quat_w = math_utils.combine_frame_transforms(
-            pos_w, quat_w, self._offset_pos[env_ids], self._offset_quat[env_ids]
+        transforms = self._get_view_transforms_wp()
+        wp.launch(
+            update_ray_caster_kernel,
+            dim=(self._num_envs, self.num_rays),
+            inputs=[
+                transforms,
+                env_mask,
+                self._offset_pos_wp,
+                self._offset_quat_wp,
+                self._drift,
+                self._ray_cast_drift,
+                self._ray_starts_local,
+                self._ray_directions_local,
+                int(ALIGNMENT_BASE),
+            ],
+            outputs=[
+                self._pos_w_wp,
+                self._quat_w_wp,
+                self._ray_starts_w,
+                self._ray_directions_w,
+            ],
+            device=self._device,
         )
-        # Store camera pose in CameraData (torch tensors) and warp-backed orientation buffer
-        self._data.pos_w[env_ids] = pos_w
-        self._data.quat_w_world[env_ids] = quat_w
-        self._quat_w_wp_torch[env_ids] = quat_w
-
-        # Rotate local ray starts and directions into world frame using full camera orientation
-        quat_w_repeated = quat_w.repeat(1, self.num_rays).reshape(-1, 4)
-        ray_starts_local = self.ray_starts[env_ids].reshape(-1, 3)
-        ray_dirs_local = self.ray_directions[env_ids].reshape(-1, 3)
-
-        ray_starts_world = math_utils.quat_apply(quat_w_repeated, ray_starts_local).reshape(
-            len(env_ids), self.num_rays, 3
-        )
-        ray_starts_world += pos_w.unsqueeze(1)
-        ray_dirs_world = math_utils.quat_apply(quat_w_repeated, ray_dirs_local).reshape(len(env_ids), self.num_rays, 3)
-
-        # Write back into the warp-backed buffers via zero-copy torch views
-        self._ray_starts_w_torch[env_ids] = ray_starts_world
-        self._ray_directions_w_torch[env_ids] = ray_dirs_world
 
     def _update_buffers_impl(self, env_mask: wp.array):
         """Fills the buffers of the sensor data."""
-        env_ids = wp.to_torch(env_mask).nonzero(as_tuple=False).squeeze(-1)
-        if len(env_ids) == 0:
-            return
-
         self._update_ray_infos(env_mask)
 
         # Increment frame count for updated environments
-        self._frame[env_ids] += 1
+        wp.launch(
+            increment_frame_masked_kernel,
+            dim=self._num_envs,
+            inputs=[env_mask, self._frame_wp],
+            device=self._device,
+        )
 
         self._update_mesh_transforms()
 
@@ -271,21 +277,68 @@ class BaseMultiMeshRayCasterCamera(BaseRayCasterCamera, BaseMultiMeshRayCaster):
                 device=self._device,
             )
             # Apply depth clipping on the intermediate buffer (leaves _ray_distance_cam_w unmodified)
-            self._apply_depth_clipping(env_mask, self._distance_to_image_plane_wp)
-            d2ip_torch = wp.to_torch(self._distance_to_image_plane_wp)
-            self._data.output["distance_to_image_plane"][env_ids] = d2ip_torch[env_ids].view(-1, *self.image_shape, 1)
+            if self._depth_clip_enabled:
+                wp.launch(
+                    apply_depth_clipping_masked_kernel,
+                    dim=(self._num_envs, self.num_rays),
+                    inputs=[
+                        env_mask,
+                        float(self.cfg.max_distance),
+                        self._depth_clip_fill_value,
+                        self._distance_to_image_plane_wp,
+                    ],
+                    device=self._device,
+                )
+            wp.launch(
+                copy_float2d_to_image1_masked_kernel,
+                dim=(self._num_envs, self.num_rays),
+                inputs=[
+                    env_mask,
+                    self._distance_to_image_plane_wp,
+                    int(self.image_shape[1]),
+                    self._data.output["distance_to_image_plane"].warp,
+                ],
+                device=self._device,
+            )
 
         if "distance_to_camera" in self.cfg.data_types:
             # d2ip (if requested) was computed before this block so _ray_distance_cam_w is still unclipped.
-            self._apply_depth_clipping(env_mask, self._ray_distance_cam_w)
-            ray_dist_torch = wp.to_torch(self._ray_distance_cam_w)
-            self._data.output["distance_to_camera"][env_ids] = ray_dist_torch[env_ids].view(-1, *self.image_shape, 1)
+            if self._depth_clip_enabled:
+                wp.launch(
+                    apply_depth_clipping_masked_kernel,
+                    dim=(self._num_envs, self.num_rays),
+                    inputs=[
+                        env_mask,
+                        float(self.cfg.max_distance),
+                        self._depth_clip_fill_value,
+                        self._ray_distance_cam_w,
+                    ],
+                    device=self._device,
+                )
+            wp.launch(
+                copy_float2d_to_image1_masked_kernel,
+                dim=(self._num_envs, self.num_rays),
+                inputs=[
+                    env_mask,
+                    self._ray_distance_cam_w,
+                    int(self.image_shape[1]),
+                    self._data.output["distance_to_camera"].warp,
+                ],
+                device=self._device,
+            )
 
         if return_normal:
-            ray_normal_torch = wp.to_torch(self._ray_normal_w)
-            self._data.output["normals"][env_ids] = ray_normal_torch[env_ids].view(-1, *self.image_shape, 3)
+            wp.launch(
+                copy_vec3_2d_to_image3_masked_kernel,
+                dim=(self._num_envs, self.num_rays),
+                inputs=[env_mask, self._ray_normal_w, int(self.image_shape[1]), self._data.output["normals"].warp],
+                device=self._device,
+            )
 
         if self.cfg.update_mesh_ids:
-            self._data.image_mesh_ids[env_ids] = wp.to_torch(self._ray_mesh_id_w)[env_ids].view(
-                -1, *self.image_shape, 1
+            wp.launch(
+                copy_int16_2d_to_image1_masked_kernel,
+                dim=(self._num_envs, self.num_rays),
+                inputs=[env_mask, self._ray_mesh_id_w, int(self.image_shape[1]), self._data.image_mesh_ids.warp],
+                device=self._device,
             )

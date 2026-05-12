@@ -13,3 +13,9 @@ Added
   transforms off :class:`~newton.sensors.SensorFrameTransform` against a
   world-origin reference. Static parents/targets bypass the site
   machinery and serve cached per-env ``wp.transformf`` arrays.
+
+Changed
+^^^^^^^
+
+* Changed Newton tracked target mesh updates to copy site poses directly into
+  Warp mesh pose tables instead of staging through torch views.

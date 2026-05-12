@@ -7,7 +7,6 @@ from __future__ import annotations
 
 # pyright: reportInvalidTypeForm=none, reportPrivateUsage=none
 import re
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -17,6 +16,12 @@ from pxr import UsdPhysics
 
 import isaaclab.sim as sim_utils
 from isaaclab.sensors.ray_caster.base_ray_caster import BaseRayCaster
+from isaaclab.sensors.ray_caster.kernels import (
+    ALIGNMENT_BASE,
+    copy_mesh_poses_to_table_kernel,
+    update_ray_caster_kernel,
+)
+from isaaclab.utils.warp import ProxyArray
 
 from isaaclab_newton.physics import NewtonManager
 
@@ -44,6 +49,20 @@ def _newton_site_world_poses_kernel(
     out_quat[i] = wp.transform_get_rotation(world_xform)
 
 
+@wp.kernel
+def _gather_pose_by_index_kernel(
+    indices: wp.array(dtype=wp.int32),
+    pos_src: wp.array(dtype=wp.vec3f),
+    quat_src: wp.array(dtype=wp.quatf),
+    pos_dst: wp.array(dtype=wp.vec3f),
+    quat_dst: wp.array(dtype=wp.quatf),
+):
+    i = wp.tid()
+    src_idx = indices[i]
+    pos_dst[i] = pos_src[src_idx]
+    quat_dst[i] = quat_src[src_idx]
+
+
 def _find_physics_ancestor(prim):
     """Return the nearest rigid-body ancestor for a sensor or target prim."""
     ancestor = prim
@@ -57,11 +76,6 @@ def _find_physics_ancestor(prim):
 def _newton_body_pattern(body_path: str) -> str:
     """Convert a concrete env index to a regex wildcard for prototype body matching."""
     return re.sub(r"^(/World/envs/)env_\d+/", r"\1env_.*/", body_path)
-
-
-def _xform_from_pose(pos, quat) -> wp.transform:
-    """Create a Warp transform from Isaac Lab ``xyzw`` pose values."""
-    return wp.transform(wp.vec3(float(pos[0]), float(pos[1]), float(pos[2])), wp.quat(*[float(v) for v in quat]))
 
 
 def _identity_offsets(count: int, device: str) -> tuple[wp.array, wp.array]:
@@ -109,14 +123,12 @@ class _NewtonRayCasterMixin:
             body = _find_physics_ancestor(prim)
             if body is None:
                 pos, quat = sim_utils.resolve_prim_pose(prim)
-                labels.append(NewtonManager.cl_register_site(None, _xform_from_pose(pos, quat)))
+                xform = wp.transform(wp.vec3(*[float(v) for v in pos]), wp.quat(*[float(v) for v in quat]))
+                labels.append(NewtonManager.cl_register_site(None, xform))
             else:
                 pos, quat = sim_utils.resolve_prim_pose(prim, body)
-                labels.append(
-                    NewtonManager.cl_register_site(
-                        _newton_body_pattern(str(body.GetPath())), _xform_from_pose(pos, quat)
-                    )
-                )
+                xform = wp.transform(wp.vec3(*[float(v) for v in pos]), wp.quat(*[float(v) for v in quat]))
+                labels.append(NewtonManager.cl_register_site(_newton_body_pattern(str(body.GetPath())), xform))
         # Keep the first copy of each label; cloned envs can report the same prototype site more than once.
         return list(dict.fromkeys(labels))
 
@@ -131,26 +143,60 @@ class _NewtonRayCasterMixin:
         self._newton_pose_w = wp.zeros(self._view_count, dtype=wp.transformf, device=self._device)
         self._newton_pos_w = wp.zeros(self._view_count, dtype=wp.vec3f, device=self._device)
         self._newton_quat_w = wp.zeros(self._view_count, dtype=wp.quatf, device=self._device)
-        self._newton_pos_w_torch = wp.to_torch(self._newton_pos_w)
-        self._newton_quat_w_torch = wp.to_torch(self._newton_quat_w)
+        self._newton_pos_w_proxy = ProxyArray(self._newton_pos_w)
+        self._newton_quat_w_proxy = ProxyArray(self._newton_quat_w)
         self._offset_pos_wp, self._offset_quat_wp = _identity_offsets(self._view_count, self._device)
 
-    def _get_view_transforms_wp(self: Any) -> wp.array:
-        """Return current Newton site transforms as ``wp.transformf``."""
+    def _update_ray_infos(self: Any, env_mask: wp.array):
+        """Update Newton site poses and transform local rays in a single ray-caster kernel."""
         self._update_newton_site_transforms(
             self._sensor_site_indices, self._newton_pose_w, self._newton_pos_w, self._newton_quat_w
         )
-        return self._newton_pose_w
+        pos_w = self._pos_w_wp if hasattr(self, "_pos_w_wp") else self._data._pos_w
+        quat_w = self._quat_w_wp if hasattr(self, "_quat_w_wp") else self._data._quat_w
+        alignment_mode = int(ALIGNMENT_BASE) if hasattr(self, "_pos_w_wp") else self._alignment_mode
+        wp.launch(
+            update_ray_caster_kernel,
+            dim=(self._num_envs, self.num_rays),
+            inputs=[
+                self._newton_pose_w,
+                env_mask,
+                self._offset_pos_wp,
+                self._offset_quat_wp,
+                self._drift,
+                self._ray_cast_drift,
+                self._ray_starts_local,
+                self._ray_directions_local,
+                alignment_mode,
+            ],
+            outputs=[
+                pos_w,
+                quat_w,
+                self._ray_starts_w,
+                self._ray_directions_w,
+            ],
+            device=self._device,
+        )
 
     def get_world_poses(self: Any, indices=None):
         """Return world poses for camera helpers that still use pose tuples."""
-        self._get_view_transforms_wp()
-        if indices is None:
-            return SimpleNamespace(torch=self._newton_pos_w_torch), SimpleNamespace(torch=self._newton_quat_w_torch)
-        idx = wp.to_torch(indices).to(dtype=torch.long) if isinstance(indices, wp.array) else indices
-        return SimpleNamespace(torch=self._newton_pos_w_torch[idx]), SimpleNamespace(
-            torch=self._newton_quat_w_torch[idx]
+        self._update_newton_site_transforms(
+            self._sensor_site_indices, self._newton_pose_w, self._newton_pos_w, self._newton_quat_w
         )
+        if indices is None:
+            return self._newton_pos_w_proxy, self._newton_quat_w_proxy
+        if not isinstance(indices, wp.array):
+            indices = wp.array(indices, dtype=wp.int32, device=self._device)
+        pos_w = wp.zeros(indices.shape[0], dtype=wp.vec3f, device=self._device)
+        quat_w = wp.zeros(indices.shape[0], dtype=wp.quatf, device=self._device)
+        wp.launch(
+            _gather_pose_by_index_kernel,
+            dim=indices.shape[0],
+            inputs=[indices, self._newton_pos_w, self._newton_quat_w],
+            outputs=[pos_w, quat_w],
+            device=self._device,
+        )
+        return ProxyArray(pos_w), ProxyArray(quat_w)
 
     def _create_tracked_target_view(self: Any, target_prim_path: str):
         """Resolve dynamic multi-mesh target sites to raw Newton site indices."""
@@ -176,17 +222,25 @@ class _NewtonRayCasterMixin:
             quat_buf = wp.zeros(site_count, dtype=wp.quatf, device=self._device)
             pose_buf = wp.zeros(site_count, dtype=wp.transformf, device=self._device)
             self._update_newton_site_transforms(site_indices, pose_buf, pos_buf, quat_buf)
-            pos_w = wp.to_torch(pos_buf)
-            quat_w = wp.to_torch(quat_buf)
             meshes_per_env = site_count
             if site_count != 1:
                 # Newton sites arrive as a flat list across envs; the mesh table is indexed per env.
                 meshes_per_env = site_count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, meshes_per_env, 3)
-                quat_w = quat_w.view(self._num_envs, meshes_per_env, 4)
 
-            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = pos_w
-            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = quat_w
+            wp.launch(
+                copy_mesh_poses_to_table_kernel,
+                dim=(self._num_envs, meshes_per_env),
+                inputs=[
+                    pos_buf,
+                    quat_buf,
+                    int(meshes_per_env),
+                    int(mesh_idx),
+                    bool(site_count == 1),
+                    self._mesh_positions_w,
+                    self._mesh_orientations_w,
+                ],
+                device=self._device,
+            )
             mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
 
     def _update_newton_site_transforms(

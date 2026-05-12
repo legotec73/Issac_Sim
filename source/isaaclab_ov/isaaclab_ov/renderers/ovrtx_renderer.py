@@ -391,6 +391,7 @@ class OVRTXRenderer(BaseRenderer):
         """
         render_data.warp_buffers = {}
         for name, tensor in output_data.items():
+            tensor = tensor.torch if hasattr(tensor, "torch") else tensor
             if not tensor.is_contiguous():
                 if tensor.data_ptr() in {t.data_ptr() for t in output_data.values() if t.is_contiguous()}:
                     continue

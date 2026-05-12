@@ -19,11 +19,11 @@ import isaaclab.utils.math as math_utils
 from isaaclab.sim.simulation_context import SimulationContext
 from isaaclab.utils.math import matrix_from_quat
 from isaaclab.utils.mesh import PRIMITIVE_MESH_TYPES, create_trimesh_from_geom_mesh, create_trimesh_from_geom_shape
-from isaaclab.utils.warp import convert_to_warp_mesh
+from isaaclab.utils.warp import ProxyArray, convert_to_warp_mesh
 from isaaclab.utils.warp import kernels as warp_kernels
 
 from .base_ray_caster import BaseRayCaster
-from .kernels import fill_float2d_masked_kernel, fill_vec3_inf_kernel
+from .kernels import copy_mesh_poses_to_table_kernel, fill_float2d_masked_kernel, fill_vec3_inf_kernel
 from .multi_mesh_ray_caster_data import MultiMeshRayCasterData
 
 if TYPE_CHECKING:
@@ -181,16 +181,9 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
             mesh_positions.append(positions_in_env)
             mesh_orientations.append(orientations_in_env)
 
-        total_n_meshes_per_env = len(multi_mesh_ids_flattened[0])
         self._mesh_ids_wp = wp.array2d(multi_mesh_ids_flattened, dtype=wp.uint64, device=self.device)
-        self._mesh_positions_w = wp.zeros((self._num_envs, total_n_meshes_per_env), dtype=wp.vec3, device=self.device)
-        self._mesh_orientations_w = wp.zeros(
-            (self._num_envs, total_n_meshes_per_env), dtype=wp.quat, device=self.device
-        )
-        self._mesh_positions_w_torch = wp.to_torch(self._mesh_positions_w)
-        self._mesh_orientations_w_torch = wp.to_torch(self._mesh_orientations_w)
-        self._mesh_positions_w_torch[:] = torch.tensor(mesh_positions, dtype=torch.float32, device=self.device)
-        self._mesh_orientations_w_torch[:] = torch.tensor(mesh_orientations, dtype=torch.float32, device=self.device)
+        self._mesh_positions_w = wp.array2d(mesh_positions, dtype=wp.vec3f, device=self.device)
+        self._mesh_orientations_w = wp.array2d(mesh_orientations, dtype=wp.quatf, device=self.device)
 
     def _build_mesh_records(self, target_cfg: _RaycastTargetCfg, plan: ClonePlan | None, dummy_mesh_id: int | None):
         """Build mesh records for the target configuration."""
@@ -347,8 +340,7 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
         self._ray_distance_w = wp.zeros((self._view_count, self.num_rays), dtype=wp.float32, device=self._device)
         if self.cfg.update_mesh_ids:
             self._ray_mesh_id_w = wp.zeros((self._view_count, self.num_rays), dtype=wp.int16, device=self._device)
-            # Zero-copy torch view with the trailing dim expected by consumers of ray_mesh_ids
-            self._data.ray_mesh_ids = wp.to_torch(self._ray_mesh_id_w).unsqueeze(-1)
+            self._data.ray_mesh_ids = ProxyArray(self._ray_mesh_id_w)
         else:
             # Dummy 1×1 buffer so the kernel launch always has a valid array to bind
             self._ray_mesh_id_w = wp.empty((1, 1), dtype=wp.int16, device=self._device)
@@ -369,22 +361,27 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
                 mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
                 continue
 
-            # update position of the target meshes
             pos_w, ori_w = view.get_world_poses(None)
-            pos_w, ori_w = pos_w.torch, ori_w.torch
-            pos_w = pos_w.squeeze(0) if len(pos_w.shape) == 3 else pos_w
-            ori_w = ori_w.squeeze(0) if len(ori_w.shape) == 3 else ori_w
-
-            view_count = getattr(view, "count", pos_w.shape[0])
+            view_count = getattr(view, "count", pos_w.warp.shape[0])
             meshes_per_env = view_count
             if view_count != 1:
                 # Backend views return a flat list across envs; the mesh table is indexed per env.
                 meshes_per_env = view_count // self._num_envs
-                pos_w = pos_w.view(self._num_envs, meshes_per_env, 3)
-                ori_w = ori_w.view(self._num_envs, meshes_per_env, 4)
 
-            self._mesh_positions_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = pos_w
-            self._mesh_orientations_w_torch[:, mesh_idx : mesh_idx + meshes_per_env] = ori_w
+            wp.launch(
+                copy_mesh_poses_to_table_kernel,
+                dim=(self._num_envs, meshes_per_env),
+                inputs=[
+                    pos_w.warp,
+                    ori_w.warp,
+                    int(meshes_per_env),
+                    int(mesh_idx),
+                    bool(view_count == 1),
+                    self._mesh_positions_w,
+                    self._mesh_orientations_w,
+                ],
+                device=self._device,
+            )
             mesh_idx += self._num_meshes_per_env[target_cfg.prim_expr]
 
     def _update_buffers_impl(self, env_mask: wp.array):

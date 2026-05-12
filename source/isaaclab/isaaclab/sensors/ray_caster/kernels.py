@@ -194,6 +194,120 @@ def fill_float2d_masked_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def increment_frame_masked_kernel(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    # output
+    frame: wp.array(dtype=wp.int64),
+):
+    """Increment frame counters for masked environments."""
+    env = wp.tid()
+    if env_mask[env]:
+        frame[env] = frame[env] + wp.int64(1)
+
+
+@wp.kernel(enable_backward=False)
+def copy_float2d_to_image1_masked_kernel(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    src: wp.array2d(dtype=wp.float32),
+    width: int,
+    # output
+    dst: wp.array4d(dtype=wp.float32),
+):
+    """Copy a flat per-ray float buffer to ``(N, H, W, 1)`` camera output."""
+    env, ray = wp.tid()
+    if not env_mask[env]:
+        return
+    row = ray // width
+    col = ray - row * width
+    dst[env, row, col, 0] = src[env, ray]
+
+
+@wp.kernel(enable_backward=False)
+def copy_vec3_2d_to_image3_masked_kernel(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    src: wp.array2d(dtype=wp.vec3f),
+    width: int,
+    # output
+    dst: wp.array4d(dtype=wp.float32),
+):
+    """Copy a flat per-ray vec3 buffer to ``(N, H, W, 3)`` camera output."""
+    env, ray = wp.tid()
+    if not env_mask[env]:
+        return
+    row = ray // width
+    col = ray - row * width
+    value = src[env, ray]
+    dst[env, row, col, 0] = value[0]
+    dst[env, row, col, 1] = value[1]
+    dst[env, row, col, 2] = value[2]
+
+
+@wp.kernel(enable_backward=False)
+def copy_int16_2d_to_image1_masked_kernel(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    src: wp.array2d(dtype=wp.int16),
+    width: int,
+    # output
+    dst: wp.array4d(dtype=wp.int16),
+):
+    """Copy a flat per-ray int16 buffer to ``(N, H, W, 1)`` camera output."""
+    env, ray = wp.tid()
+    if not env_mask[env]:
+        return
+    row = ray // width
+    col = ray - row * width
+    dst[env, row, col, 0] = src[env, ray]
+
+
+@wp.kernel(enable_backward=False)
+def copy_mesh_poses_to_table_kernel(
+    # input
+    positions_src: wp.array(dtype=wp.vec3f),
+    orientations_src: wp.array(dtype=wp.quatf),
+    meshes_per_env: int,
+    mesh_offset: int,
+    broadcast_single_source: bool,
+    # output
+    positions_dst: wp.array2d(dtype=wp.vec3f),
+    orientations_dst: wp.array2d(dtype=wp.quatf),
+):
+    """Copy flat tracked-mesh poses into the rectangular per-env mesh table."""
+    env, local_mesh = wp.tid()
+    src_index = local_mesh
+    if not broadcast_single_source:
+        src_index = env * meshes_per_env + local_mesh
+    dst_index = mesh_offset + local_mesh
+    positions_dst[env, dst_index] = positions_src[src_index]
+    orientations_dst[env, dst_index] = orientations_src[src_index]
+
+
+@wp.kernel(enable_backward=False)
+def copy_mesh_transforms_to_table_kernel(
+    # input
+    transforms_src: wp.array(dtype=wp.transformf),
+    meshes_per_env: int,
+    mesh_offset: int,
+    broadcast_single_source: bool,
+    # output
+    positions_dst: wp.array2d(dtype=wp.vec3f),
+    orientations_dst: wp.array2d(dtype=wp.quatf),
+):
+    """Copy flat tracked-mesh transforms into the rectangular per-env mesh table."""
+    env, local_mesh = wp.tid()
+    src_index = local_mesh
+    if not broadcast_single_source:
+        src_index = env * meshes_per_env + local_mesh
+    dst_index = mesh_offset + local_mesh
+    xform = transforms_src[src_index]
+    positions_dst[env, dst_index] = wp.transform_get_translation(xform)
+    orientations_dst[env, dst_index] = wp.transform_get_rotation(xform)
+
+
+@wp.kernel(enable_backward=False)
 def compute_distance_to_image_plane_masked_kernel(
     # input
     env_mask: wp.array(dtype=wp.bool),

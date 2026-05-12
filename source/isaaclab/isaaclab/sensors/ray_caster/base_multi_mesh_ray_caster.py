@@ -23,7 +23,7 @@ from isaaclab.utils.warp import ProxyArray, convert_to_warp_mesh
 from isaaclab.utils.warp import kernels as warp_kernels
 
 from .base_ray_caster import BaseRayCaster
-from .kernels import copy_mesh_poses_to_table_kernel, fill_float2d_masked_kernel, fill_vec3_inf_kernel
+from .kernels import copy_mesh_poses_to_table_kernel, fill_ray_hits_distance_inf_kernel
 from .multi_mesh_ray_caster_data import MultiMeshRayCasterData
 
 if TYPE_CHECKING:
@@ -31,12 +31,7 @@ if TYPE_CHECKING:
 
     from .multi_mesh_ray_caster_cfg import MultiMeshRayCasterCfg
 
-    _RaycastTargetCfg = MultiMeshRayCasterCfg.RaycastTargetCfg
-
 logger = logging.getLogger(__name__)
-
-_MeshRecord = tuple[int, tuple[float, float, float], tuple[float, float, float, float]]
-"""``(warp mesh id, world position, world quaternion (x, y, z, w))`` for one mesh placement."""
 
 
 class BaseMultiMeshRayCaster(BaseRayCaster):
@@ -142,7 +137,7 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
         """Initialize mesh buffers from the ClonePlan when env-scoped, else from the stage."""
         sim = SimulationContext.instance()
         plan = sim.get_clone_plan() if sim is not None else None
-        target_records_by_expr: dict[str, list[list[_MeshRecord]]] = {}
+        target_records_by_expr = {}
         dummy_mesh_id: int | None = None
         self._mesh_views = []
 
@@ -160,34 +155,41 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
                 f"No meshes found for ray-casting! Please check the mesh prim paths: {self.cfg.mesh_prim_paths}"
             )
 
-        dummy_record = (dummy_mesh_id, (1.0e9, 1.0e9, 1.0e9), (0.0, 0.0, 0.0, 1.0))
-        multi_mesh_ids_flattened: list[list[int]] = []
-        mesh_positions: list[list[tuple[float, float, float]]] = []
-        mesh_orientations: list[list[tuple[float, float, float, float]]] = []
+        total_meshes_per_env = sum(
+            self._num_meshes_per_env[target_cfg.prim_expr] for target_cfg in self._raycast_targets_cfg
+        )
+        mesh_ids = np.full((self._num_envs, total_meshes_per_env), dummy_mesh_id, dtype=np.uint64)
+        mesh_positions = np.full((self._num_envs, total_meshes_per_env, 3), 1.0e9, dtype=np.float32)
+        mesh_orientations = np.zeros((self._num_envs, total_meshes_per_env, 4), dtype=np.float32)
+        mesh_orientations[..., 3] = 1.0
 
-        # Pack all targets into the rectangular table used by the Warp kernel.
-        for env_id in range(self._num_envs):
-            meshes_in_env: list[int] = []
-            positions_in_env: list[tuple[float, float, float]] = []
-            orientations_in_env: list[tuple[float, float, float, float]] = []
-            for target_cfg in self._raycast_targets_cfg:
-                records = list(target_records_by_expr[target_cfg.prim_expr][env_id])
-                records.extend([dummy_record] * (self._num_meshes_per_env[target_cfg.prim_expr] - len(records)))
-                for mesh_id, pos, quat in records:
-                    meshes_in_env.append(mesh_id)
-                    positions_in_env.append(pos)
-                    orientations_in_env.append(quat)
-            multi_mesh_ids_flattened.append(meshes_in_env)
-            mesh_positions.append(positions_in_env)
-            mesh_orientations.append(orientations_in_env)
+        mesh_offset = 0
+        for target_cfg in self._raycast_targets_cfg:
+            records_per_env = target_records_by_expr[target_cfg.prim_expr]
+            target_width = self._num_meshes_per_env[target_cfg.prim_expr]
+            for env_id, records in enumerate(records_per_env):
+                if not records:
+                    continue
+                count = len(records)
+                record_mesh_ids, record_positions, record_orientations = zip(*records)
+                target_slice = slice(mesh_offset, mesh_offset + count)
+                mesh_ids[env_id, target_slice] = np.asarray(record_mesh_ids, dtype=np.uint64)
+                mesh_positions[env_id, target_slice] = np.asarray(record_positions, dtype=np.float32)
+                mesh_orientations[env_id, target_slice] = np.asarray(record_orientations, dtype=np.float32)
+            mesh_offset += target_width
 
-        self._mesh_ids_wp = wp.array2d(multi_mesh_ids_flattened, dtype=wp.uint64, device=self.device)
+        self._mesh_ids_wp = wp.array2d(mesh_ids, dtype=wp.uint64, device=self.device)
         self._mesh_positions_w = wp.array2d(mesh_positions, dtype=wp.vec3f, device=self.device)
         self._mesh_orientations_w = wp.array2d(mesh_orientations, dtype=wp.quatf, device=self.device)
 
-    def _build_mesh_records(self, target_cfg: _RaycastTargetCfg, plan: ClonePlan | None, dummy_mesh_id: int | None):
+    def _build_mesh_records(
+        self,
+        target_cfg: MultiMeshRayCasterCfg.RaycastTargetCfg,
+        plan: ClonePlan | None,
+        dummy_mesh_id: int | None,
+    ):
         """Build mesh records for the target configuration."""
-        records_per_env: list[list[_MeshRecord]] = [[] for _ in range(self._num_envs)]
+        records_per_env = [[] for _ in range(self._num_envs)]
         target_in_plan = False
 
         # Prefer ClonePlan data for env-scoped targets; destination USD prims may not exist.
@@ -257,7 +259,7 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
         if not target_prims:
             raise RuntimeError(f"Failed to find a prim at path expression: {target_cfg.prim_expr}")
 
-        records: list[_MeshRecord] = []
+        records = []
         for target_prim in target_prims:
             mesh_id = self._load_target_prim_warp_mesh(target_prim, target_cfg)
             dummy_mesh_id = mesh_id if dummy_mesh_id is None else dummy_mesh_id
@@ -391,15 +393,9 @@ class BaseMultiMeshRayCaster(BaseRayCaster):
 
         # Fill output and distance buffers with inf for masked environments
         wp.launch(
-            fill_vec3_inf_kernel,
+            fill_ray_hits_distance_inf_kernel,
             dim=(self._num_envs, self.num_rays),
-            inputs=[env_mask, float("inf"), self._data._ray_hits_w],
-            device=self._device,
-        )
-        wp.launch(
-            fill_float2d_masked_kernel,
-            dim=(self._num_envs, self.num_rays),
-            inputs=[env_mask, float("inf"), self._ray_distance_w],
+            inputs=[env_mask, self._data._ray_hits_w, self._ray_distance_w],
             device=self._device,
         )
 

@@ -27,7 +27,7 @@ from .kernels import (
     compute_distance_to_image_plane_masked_kernel,
     copy_float2d_to_image1_masked_kernel,
     copy_vec3_2d_to_image3_masked_kernel,
-    fill_float2d_masked_kernel,
+    fill_ray_hits_distance_inf_kernel,
     fill_vec3_inf_kernel,
     increment_frame_masked_kernel,
     update_ray_caster_kernel,
@@ -365,19 +365,11 @@ class BaseRayCasterCamera(BaseRayCaster):
 
         self._update_ray_infos(env_mask)
 
-        # Fill ray hit positions with inf before raycasting
+        # Fill ray hit and distance buffers with inf before raycasting
         wp.launch(
-            fill_vec3_inf_kernel,
+            fill_ray_hits_distance_inf_kernel,
             dim=(self._num_envs, self.num_rays),
-            inputs=[env_mask, float("inf"), self._ray_hits_w_wp],
-            device=self._device,
-        )
-
-        # Fill ray distance with inf before raycasting
-        wp.launch(
-            fill_float2d_masked_kernel,
-            dim=(self._num_envs, self.num_rays),
-            inputs=[env_mask, float("inf"), self._ray_distance],
+            inputs=[env_mask, self._ray_hits_w_wp, self._ray_distance],
             device=self._device,
         )
 
@@ -388,7 +380,7 @@ class BaseRayCasterCamera(BaseRayCaster):
             wp.launch(
                 fill_vec3_inf_kernel,
                 dim=(self._num_envs, self.num_rays),
-                inputs=[env_mask, float("inf"), self._ray_normal_w],
+                inputs=[env_mask, wp.inf, self._ray_normal_w],
                 device=self._device,
             )
 

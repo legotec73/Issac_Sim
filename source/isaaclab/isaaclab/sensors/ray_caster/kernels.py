@@ -194,6 +194,30 @@ def fill_float2d_masked_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def fill_ray_hits_distance_inf_kernel(
+    # input
+    env_mask: wp.array(dtype=wp.bool),
+    # output
+    ray_hits: wp.array2d(dtype=wp.vec3f),
+    ray_distance: wp.array2d(dtype=wp.float32),
+):
+    """Fill ray hit and distance buffers with infinity for masked environments.
+
+    Launch with dim=(num_envs, num_rays).
+
+    Args:
+        env_mask: Boolean mask for which environments to update. Shape is (num_envs,).
+        ray_hits: Ray hit positions to fill with ``wp.inf``. Shape is (num_envs, num_rays).
+        ray_distance: Ray distances to fill with ``wp.inf``. Shape is (num_envs, num_rays).
+    """
+    env, ray = wp.tid()
+    if not env_mask[env]:
+        return
+    ray_hits[env, ray] = wp.vec3f(wp.inf, wp.inf, wp.inf)
+    ray_distance[env, ray] = wp.inf
+
+
+@wp.kernel(enable_backward=False)
 def increment_frame_masked_kernel(
     # input
     env_mask: wp.array(dtype=wp.bool),

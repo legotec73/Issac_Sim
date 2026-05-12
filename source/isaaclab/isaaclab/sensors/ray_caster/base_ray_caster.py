@@ -58,9 +58,10 @@ class BaseRayCaster(SensorBase):
     meshes: ClassVar[dict[tuple[str, str], wp.Mesh]] = {}
     """A dictionary to store warp meshes for raycasting, shared across all instances.
 
-    The keys are ``(prim_path, device)`` tuples and values are the corresponding warp Mesh objects.
-    Including the device in the key prevents a mesh created on one device (e.g. CPU) from being
-    reused by a kernel running on a different device (e.g. CUDA)."""
+    The keys are ``(prim_path, device)`` tuples and values are the corresponding warp Mesh objects. Meshes are
+    created lazily for the sensor's active device, not eagerly for every device. Including the device in the key
+    prevents a mesh created on one device (e.g. CPU) from being reused by a kernel running on a different device
+    (e.g. CUDA) when multiple simulation contexts or tests use different devices in the same Python process."""
     _instance_count: ClassVar[int] = 0
     """A counter to track the number of RayCaster instances, used to manage class variable lifecycle."""
 
@@ -309,7 +310,7 @@ class BaseRayCaster(SensorBase):
         wp.launch(
             fill_vec3_inf_kernel,
             dim=(self._num_envs, self.num_rays),
-            inputs=[env_mask, float("inf"), self._data._ray_hits_w],
+            inputs=[env_mask, wp.inf, self._data._ray_hits_w],
             device=self._device,
         )
 

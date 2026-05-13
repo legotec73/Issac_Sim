@@ -10,10 +10,10 @@
 These tests require Isaac Sim (AppLauncher). They cover the integration-level
 items from ``TODO_ray_caster_kernel_tests.md``:
 
-- ``_get_view_transforms_wp`` ArticulationView and RigidBodyView paths
+- ``_get_sensor_transforms_wp`` ArticulationView and RigidBodyView paths
 - ``MultiMeshRayCaster`` env_mask behavior
 - ``MultiMeshRayCasterCamera.set_intrinsic_matrices`` propagation
-- ``_update_mesh_transforms`` non-identity orientation offset (known bug, xfail)
+- ``_update_mesh_transforms`` non-identity orientation offset
 - Depth clipping ordering for ``MultiMeshRayCasterCamera``
 """
 
@@ -31,6 +31,7 @@ import warp as wp
 from pxr import UsdGeom, UsdPhysics
 
 import isaaclab.sim as sim_utils
+from isaaclab.cloner.clone_plan import ClonePlan
 from isaaclab.sensors.ray_caster import (
     MultiMeshRayCaster,
     MultiMeshRayCasterCamera,
@@ -45,6 +46,7 @@ from isaaclab.terrains.utils import create_prim_from_mesh
 
 _GROUND_PATH = "/World/Ground"
 _DT = 0.01
+_DUMMY_MESH_POSITION_NORM = 1.0e8
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +77,16 @@ def _single_downward_ray_cfg(prim_path: str) -> RayCasterCfg:
     )
 
 
+def _spawn_cube_part(part_path: str, translation: tuple[float, float, float]) -> None:
+    """Create a small mesh-bearing part under an Xform target."""
+    stage = sim_utils.get_current_stage()
+    sim_utils.create_prim(part_path, "Xform", translation=translation, stage=stage)
+    cube = UsdGeom.Cube.Define(stage, f"{part_path}/Mesh")
+    if cube is None:
+        raise RuntimeError(f"Failed to create cube mesh at {part_path}/Mesh.")
+    cube.CreateSizeAttr().Set(0.35)
+
+
 @pytest.fixture
 def sim_ground():
     sim = _make_sim_and_ground()
@@ -84,7 +96,7 @@ def sim_ground():
 
 
 # ---------------------------------------------------------------------------
-# _get_view_transforms_wp: ArticulationView path
+# _get_sensor_transforms_wp: ArticulationView path
 # ---------------------------------------------------------------------------
 
 
@@ -95,7 +107,7 @@ def test_articulation_view_path(sim_ground):
     Verifies that sensor pos_w matches the prim's initial position and that
     the downward ray hits the ground plane.  This exercises the
     ``ArticulationView.get_root_transforms()`` quaternion-convention path in
-    :meth:`_get_view_transforms_wp`.
+    :meth:`_get_sensor_transforms_wp`.
     """
     sim = sim_ground
     expected_pos = (3.0, 4.0, 5.0)
@@ -133,7 +145,7 @@ def test_articulation_view_path(sim_ground):
 
 
 # ---------------------------------------------------------------------------
-# _get_view_transforms_wp: RigidBodyView path
+# _get_sensor_transforms_wp: RigidBodyView path
 # ---------------------------------------------------------------------------
 
 
@@ -142,7 +154,7 @@ def test_rigid_body_view_path(sim_ground):
     """Mount a ray caster on a prim with RigidBodyAPI (no ArticulationRootAPI).
 
     Exercises the ``RigidBodyView.get_transforms()`` path in
-    :meth:`_get_view_transforms_wp`.
+    :meth:`_get_sensor_transforms_wp`.
     """
     sim = sim_ground
     expected_pos = (1.0, 2.0, 6.0)
@@ -226,7 +238,7 @@ def test_multi_mesh_camera_set_intrinsic_matrices(sim_ground_camera):
     for _ in range(3):
         sim.step()
         camera.update(_DT)
-    output_before = camera.data.output["distance_to_camera"].clone()
+    output_before = camera.data.output["distance_to_camera"].torch.clone()
 
     # Change to a very different intrinsic matrix (different FOV)
     new_matrix = torch.tensor(
@@ -238,7 +250,7 @@ def test_multi_mesh_camera_set_intrinsic_matrices(sim_ground_camera):
     for _ in range(3):
         sim.step()
         camera.update(_DT)
-    output_after = camera.data.output["distance_to_camera"].clone()
+    output_after = camera.data.output["distance_to_camera"].torch.clone()
 
     assert not torch.allclose(output_before, output_after, atol=1e-3), (
         "MultiMeshRayCasterCamera: depth output must change after set_intrinsic_matrices; "
@@ -292,10 +304,10 @@ def test_multi_mesh_camera_d2ip_and_d2c_independent(sim_ground_camera):
     cam_d2ip.update(_DT)
     cam_d2c.update(_DT)
 
-    d2ip_joint = cam_joint.data.output["distance_to_image_plane"]
-    d2c_joint = cam_joint.data.output["distance_to_camera"]
-    d2ip_solo = cam_d2ip.data.output["distance_to_image_plane"]
-    d2c_solo = cam_d2c.data.output["distance_to_camera"]
+    d2ip_joint = cam_joint.data.output["distance_to_image_plane"].torch
+    d2c_joint = cam_joint.data.output["distance_to_camera"].torch
+    d2ip_solo = cam_d2ip.data.output["distance_to_image_plane"].torch
+    d2c_solo = cam_d2c.data.output["distance_to_camera"].torch
 
     # Joint camera must match solo cameras (clipping one must not corrupt the other)
     torch.testing.assert_close(d2ip_joint, d2ip_solo, atol=1e-5, rtol=1e-5)
@@ -305,6 +317,86 @@ def test_multi_mesh_camera_d2ip_and_d2c_independent(sim_ground_camera):
 # ---------------------------------------------------------------------------
 # MultiMeshRayCaster env_mask behavior
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.isaacsim_ci
+def test_multi_mesh_consumes_clone_plan_without_usd_object_clones(sim_ground):
+    """MultiMeshRayCaster can consume ClonePlan metadata without USD object clones."""
+    sim = sim_ground
+    num_envs = 3
+    stage = sim_utils.get_current_stage()
+
+    sim_utils.create_prim("/World/envs", "Xform", stage=stage)
+    for env_id in range(num_envs):
+        sim_utils.create_prim(f"/World/envs/env_{env_id}", "Xform", translation=(3.0 * env_id, 0.0, 0.0), stage=stage)
+        sim_utils.create_prim(f"/World/envs/env_{env_id}/Sensor", "Xform", translation=(0.0, 0.0, 3.0), stage=stage)
+
+    # Representative source assets live in the first concrete cloned instances,
+    # matching the scene convention used by the cloner. We do not author the
+    # env_2 destination object below; ClonePlan metadata must be enough for the
+    # raycaster to derive env_2's mesh records from env_0's source asset.
+    sim_utils.create_prim("/World/envs/env_0/Object", "Xform", stage=stage)
+    _spawn_cube_part("/World/envs/env_0/Object/part_0", (0.0, 0.0, 0.0))
+
+    sim_utils.create_prim("/World/envs/env_1/Object", "Xform", stage=stage)
+    _spawn_cube_part("/World/envs/env_1/Object/part_0", (-0.5, 0.0, 0.0))
+    _spawn_cube_part("/World/envs/env_1/Object/part_1", (0.5, 0.0, 0.0))
+
+    # This test intentionally does not call usd_replicate() for the object
+    # targets. It models the post-clone contract the scene publishes when object
+    # destinations are represented by ClonePlan metadata instead of USD prims.
+    env_root_poses = torch.zeros((num_envs, 7), dtype=torch.float32, device=sim.device)
+    env_root_poses[:, 0] = torch.arange(num_envs, dtype=torch.float32, device=sim.device) * 3.0
+    env_root_poses[:, 6] = 1.0
+    sim.set_clone_plan(
+        ClonePlan(
+            sources=["/World/envs/env_0/Object", "/World/envs/env_1/Object"],
+            destinations=["/World/envs/env_{}/Object", "/World/envs/env_{}/Object"],
+            clone_mask=torch.tensor([[True, False, True], [False, True, False]], dtype=torch.bool, device=sim.device),
+            env_root_poses=env_root_poses,
+        )
+    )
+    sim_utils.update_stage()
+
+    cfg = MultiMeshRayCasterCfg(
+        prim_path="/World/envs/env_.*/Sensor",
+        mesh_prim_paths=[
+            MultiMeshRayCasterCfg.RaycastTargetCfg(
+                prim_expr="/World/envs/env_.*/Object/part_.*",
+                track_mesh_transforms=False,
+            ),
+        ],
+        update_period=0,
+        offset=MultiMeshRayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0, 1.0)),
+        debug_vis=False,
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.5, size=(1.0, 0.0), direction=(0.0, 0.0, -1.0)),
+        ray_alignment="world",
+    )
+    sensor = MultiMeshRayCaster(cfg)
+    sim.reset()
+    sensor.update(_DT)
+
+    env0_object = stage.GetPrimAtPath("/World/envs/env_0/Object")
+    env1_object = stage.GetPrimAtPath("/World/envs/env_1/Object")
+    assert env0_object is not None and env0_object.IsValid()
+    assert env1_object is not None and env1_object.IsValid()
+    # No USD clone was authored for env_2: its mesh table entry comes from ClonePlan.
+    env2_object = stage.GetPrimAtPath("/World/envs/env_2/Object")
+    assert env2_object is None or not env2_object.IsValid()
+
+    # Shorter ClonePlan rows are padded with a dummy mesh pose far outside the ray-cast range.
+    mesh_positions = wp.to_torch(sensor._mesh_positions_w).cpu()
+    assert sensor._mesh_ids_wp.shape == (num_envs, 2)
+    assert mesh_positions.shape == (num_envs, 2, 3)
+    assert torch.linalg.norm(mesh_positions[0, 1]) > _DUMMY_MESH_POSITION_NORM
+    assert torch.linalg.norm(mesh_positions[1, 0]) < _DUMMY_MESH_POSITION_NORM
+    assert torch.linalg.norm(mesh_positions[1, 1]) < _DUMMY_MESH_POSITION_NORM
+    assert torch.linalg.norm(mesh_positions[2, 1]) > _DUMMY_MESH_POSITION_NORM
+
+    hits = sensor.data.ray_hits_w.torch
+    assert torch.isfinite(hits[0]).any(), "env_0 should hit the single-part prototype"
+    assert torch.isfinite(hits[1]).any(), "env_1 should hit the two-part prototype"
+    assert torch.isfinite(hits[2]).any(), "env_2 should hit the single-part prototype"
 
 
 @pytest.mark.isaacsim_ci
@@ -388,8 +480,8 @@ def test_update_mesh_transforms_non_identity_offset(sim_ground):
     body_prim.GetAttribute("physics:kinematicEnabled").Set(True)
 
     # Create a child Xform offset by (1, 0, 0) in the body's local frame,
-    # then place mesh geometry under it. The Xform translation is the offset
-    # that _obtain_trackable_prim_view / resolve_prim_pose will discover.
+    # then place mesh geometry under it. The tracked target view resolves this
+    # local offset and updates from the backend body pose.
     child_mesh_path = f"{body_path}/OffsetMesh"
     sim_utils.create_prim(child_mesh_path, "Xform", translation=(1.0, 0.0, 0.0))
     mesh_data = make_plane(size=(2, 2), height=0.0, center_zero=True)
@@ -426,7 +518,7 @@ def test_update_mesh_transforms_non_identity_offset(sim_ground):
 
     # Verify mesh position: body at (0,0,2) rotated 90deg Z, child offset (1,0,0) local
     # Expected: (0, 0, 2) + rotate(90degZ, (1,0,0)) = (0, 0, 2) + (0, 1, 0) = (0, 1, 2)
-    mesh_pos = sensor._mesh_positions_w_torch.clone()
+    mesh_pos = wp.to_torch(sensor._mesh_positions_w).clone()
     np.testing.assert_allclose(
         mesh_pos[0, 0].cpu().numpy(),
         [0.0, 1.0, 2.0],

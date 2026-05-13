@@ -100,6 +100,7 @@ def test_build_from_clone_plan_populates_provider_state(stub_provider, newton_st
         clone_mask=torch.tensor(
             [[True, False, True, False], [False, True, False, True], [True, True, True, True]], dtype=torch.bool
         ),
+        env_root_poses=_identity_env_root_poses(4),
     )
     stub_provider._simulation_context = SimpleNamespace(get_clone_plan=lambda: plan)
     stub_provider._stage = _silent_stage()
@@ -148,6 +149,7 @@ def test_build_from_clone_plan_skips_unused_source_rows(stub_provider, newton_st
         sources=("/World/envs/env_0/Object", "/World/envs/env_1/Object", "/World/envs/env_0/Object"),
         destinations=("/World/envs/env_{}/Object",) * 3,
         clone_mask=torch.tensor([[True, False], [False, True], [False, False]], dtype=torch.bool),
+        env_root_poses=_identity_env_root_poses(2),
     )
     stub_provider._simulation_context = SimpleNamespace(get_clone_plan=lambda: plan)
     stub_provider._stage = _silent_stage()
@@ -177,6 +179,7 @@ def test_build_from_clone_plan_uses_destination_template_for_env_lookup(stub_pro
         sources=("/Stage/scenes/env_0/Object",),
         destinations=("/Stage/scenes/env_{}/Object",),
         clone_mask=torch.ones((1, 3), dtype=torch.bool),
+        env_root_poses=_identity_env_root_poses(3),
     )
     stub_provider._simulation_context = SimpleNamespace(get_clone_plan=lambda: plan)
     stub_provider._stage = SimpleNamespace(GetPrimAtPath=_get_prim)
@@ -188,12 +191,22 @@ def test_build_from_clone_plan_uses_destination_template_for_env_lookup(stub_pro
 
 
 def test_clone_plan_carries_flat_replication_contract():
-    """``ClonePlan`` contains only sources, destinations, and the clone mask."""
+    """``ClonePlan`` contains sources, destinations, clone mask, and env root poses."""
+    env_root_poses = _identity_env_root_poses(4)
     plan = ClonePlan(
         sources=("/World/envs/env_0/Object",),
         destinations=("/World/envs/env_{}/Object",),
         clone_mask=torch.ones((1, 4), dtype=torch.bool),
+        env_root_poses=env_root_poses,
     )
     assert plan.sources == ("/World/envs/env_0/Object",)
     assert plan.destinations == ("/World/envs/env_{}/Object",)
     assert plan.clone_mask.shape == (1, 4)
+    assert plan.env_root_poses.shape == (4, 7)
+
+
+def _identity_env_root_poses(num_envs: int) -> torch.Tensor:
+    """Test helper: ``num_envs`` env-root poses at the origin with identity orientation."""
+    poses = torch.zeros((num_envs, 7), dtype=torch.float32)
+    poses[:, 6] = 1.0
+    return poses

@@ -280,7 +280,9 @@ class IsaacRtxRenderer(BaseRenderer):
     def set_outputs(self, render_data: IsaacRtxRenderData, output_data: dict[str, torch.Tensor]):
         """Store reference to output buffers for writing during render.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`."""
-        render_data.output_data = output_data
+        render_data.output_data = {
+            name: buffer.torch if hasattr(buffer, "torch") else buffer for name, buffer in output_data.items()
+        }
 
     def update_transforms(self) -> None:
         """No-op for Isaac RTX - uses USD scene directly.

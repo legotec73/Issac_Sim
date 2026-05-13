@@ -85,8 +85,8 @@ def test_ovrtx_set_outputs_wraps_caller_torch_zero_copy():
     renderer.set_outputs(render_data, data.output)
 
     assert set(render_data.warp_buffers.keys()) >= {"rgba", "depth"}
-    assert render_data.warp_buffers["rgba"].ptr == wp.from_torch(data.output["rgba"]).ptr
-    assert render_data.warp_buffers["depth"].ptr == wp.from_torch(data.output["depth"]).ptr
+    assert render_data.warp_buffers["rgba"].ptr == wp.from_torch(data.output["rgba"].torch).ptr
+    assert render_data.warp_buffers["depth"].ptr == wp.from_torch(data.output["depth"].torch).ptr
     assert "rgb" not in render_data.warp_buffers
 
 

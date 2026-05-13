@@ -271,11 +271,14 @@ def test_direct_clone_plan_multi_asset(sim):
         mass_props=sim_utils.MassPropertiesCfg(mass=1.0),
         collision_props=sim_utils.CollisionPropertiesCfg(),
     )
+    env_root_poses = torch.zeros((num_clones, 7), dtype=torch.float32, device=sim.cfg.device)
+    env_root_poses[:, 6] = 1.0
     plan = make_clone_plan(
         [[f"/World/envs/env_{i}/Object" for i in range(len(cfg.assets_cfg))]],
         ["/World/envs/env_{}/Object"],
         num_clones,
         sequential,
+        env_root_poses,
         sim.cfg.device,
     )
     spawn_paths: list[str | None] = list(plan.sources)
@@ -315,11 +318,14 @@ def _run_colocation_collision_filter(sim, asset_cfg, expected_types, assert_coun
         sim_utils.create_prim(f"/World/envs/env_{i}", "Xform", translation=(0, 0, 0))
 
     num_variants = len(asset_cfg.assets_cfg) if isinstance(asset_cfg, sim_utils.MultiAssetSpawnerCfg) else 1
+    env_root_poses = torch.zeros((num_clones, 7), dtype=torch.float32, device=sim.cfg.device)
+    env_root_poses[:, 6] = 1.0
     plan = make_clone_plan(
         [[f"/World/envs/env_{i}/Object" for i in range(num_variants)]],
         ["/World/envs/env_{}/Object"],
         num_clones,
         sequential,
+        env_root_poses,
         sim.cfg.device,
     )
     if isinstance(asset_cfg, sim_utils.MultiAssetSpawnerCfg):

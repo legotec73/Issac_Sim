@@ -95,6 +95,22 @@ SIM_DT = 0.01
 # Number of tiles for the multi-tile coverage variant.
 MULTI_TILE_COUNT = 4
 
+# Mark the gaussian-on-IsaacRtx tests xfail by default: PhysX wedges in
+# ``PhysxManager.forward`` on the first sim step when the scene is built via
+# bare ``SimulationContext`` + ``create_prim`` (as opposed to ``InteractiveScene``).
+# Reproduced on a plain sphere/cube scene with no PPISP and no splat, so the
+# trigger is the minimal-scene setup, not the gaussian asset. The PPISP-side
+# wiring this test exercises is independently covered by the unit tests in
+# ``source/isaaclab_ppisp/test/`` and by the Newton / OVRTX gaussian tests
+# (which use ``InteractiveScene`` with non-PhysX physics).
+_XFAIL_ISAAC_RTX_GAUSSIAN_PPISP = pytest.mark.xfail(
+    reason=(
+        "PhysX hangs in PhysxManager.forward on the first sim step when the scene is built "
+        "via bare SimulationContext + create_prim instead of InteractiveScene; tracked separately"
+    ),
+    strict=False,
+)
+
 
 @contextlib.contextmanager
 def _fresh_sim_with_asset(usd_path: str, device: str, num_tiles: int = 1):
@@ -161,6 +177,7 @@ if not _RENDERER_CFG_PARAMS:
 @pytest.mark.parametrize("device", ["cuda:0"])
 @pytest.mark.parametrize("renderer_cfg_cls", _RENDERER_CFG_PARAMS)
 @pytest.mark.isaacsim_ci
+@_XFAIL_ISAAC_RTX_GAUSSIAN_PPISP
 def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians(renderer_cfg_cls, device):
     """Wrapper PPISP via ``isaac_rtx`` must show every PPISP-feature signature.
 
@@ -183,6 +200,7 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians(renderer_cfg_cls
 @pytest.mark.parametrize("device", ["cuda:0"])
 @pytest.mark.parametrize("renderer_cfg_cls", _RENDERER_CFG_PARAMS)
 @pytest.mark.isaacsim_ci
+@_XFAIL_ISAAC_RTX_GAUSSIAN_PPISP
 def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_multitile(renderer_cfg_cls, device):
     """Multi-tile wrapper PPISP via ``isaac_rtx`` must hold the same invariants
     independently for every tile.

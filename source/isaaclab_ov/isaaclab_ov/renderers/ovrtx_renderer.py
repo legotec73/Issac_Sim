@@ -204,6 +204,8 @@ class OVRTXRenderer(BaseRenderer):
         the RTX exposure model OVRTX embeds does not compound on top of the
         ISP. Without an ISP, the camera prim's authored exposure is left alone.
         """
+        if not spec.camera_prim_paths:
+            return
         from isaaclab_ppisp import apply_rtx_exposure_overrides, resolve_and_normalize
 
         spec.cfg.isp_cfg = resolve_and_normalize(spec.cfg.isp_cfg, stage, spec.camera_prim_paths[0])

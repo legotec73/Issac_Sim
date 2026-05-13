@@ -19,6 +19,7 @@ import warp as wp
 from pxr import UsdGeom, UsdPhysics
 
 from isaaclab.physics.base_scene_data_provider import BaseSceneDataProvider
+from isaaclab.sim.utils.newton_model_utils import replace_newton_shape_colors
 
 logger = logging.getLogger(__name__)
 
@@ -47,13 +48,15 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
     Supports:
 
-    * body poses via a single scene-wide ovphysx ``TT.RIGID_BODY_POSE`` binding
-      covering every body (free rigid bodies and articulation links both expose
-      ``UsdPhysics.RigidBodyAPI`` and are matched by the same binding), with
-      :class:`~isaaclab.sim.views.FrameView` fallback for prims without ``RigidBodyAPI``,
-    * body velocities via a single scene-wide ``TT.RIGID_BODY_VELOCITY`` binding,
-    * camera poses via USD stage walk (same as :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`),
-    * USD stage handle,
+    * body poses via one ovphysx ``TT.RIGID_BODY_POSE`` binding per distinct
+      env-relative rigid-body path (cartpole produces 2, Allegro hand ~17).
+      Free rigid bodies and articulation links are matched uniformly because
+      both carry ``UsdPhysics.RigidBodyAPI`` — see ``_setup_scene_bindings``
+      for the bucketing logic. :class:`~isaaclab.sim.views.FrameView` fills
+      any remaining bodies that lack ``RigidBodyAPI``.
+    * body velocities via the parallel ``TT.RIGID_BODY_VELOCITY`` bindings.
+    * camera poses via USD stage walk (same as :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`).
+    * USD stage handle.
     * Newton model/state (built locally from the scene's :class:`~isaaclab.cloner.ClonePlan`
       when ``requires_newton_model`` is set).
     """
@@ -170,7 +173,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             self._build_newton_model_from_clone_plan()
 
     def _build_newton_model_from_clone_plan(self) -> None:
-        """Build the Newton model and state from the scene's :class:`ClonePlan`.
+        """Build the Newton model and state from the scene's :class:`~isaaclab.cloner.ClonePlan`.
 
         Mirrors the equivalent method on
         :class:`~isaaclab_physx.scene_data_providers.PhysxSceneDataProvider`: reads
@@ -234,6 +237,9 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
                 raise RuntimeError("newton_visualizer_prebuild returned None.")
 
             self._newton_model, self._newton_state = model, state
+            # Pull per-shape colors from USD so Rerun/Viser/Newton viewport render
+            # materials matching the source stage. Same call PhysX / Newton make.
+            replace_newton_shape_colors(self._newton_model, self._stage)
             # Newton renamed ``*_key`` → ``*_label`` mid-development; fall back so we work either way.
             label_or_key = lambda kind: list(  # noqa: E731
                 getattr(model, f"{kind}_label", None) or getattr(model, f"{kind}_key", [])
@@ -327,12 +333,21 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
         paths = self._rigid_body_view_paths or self._rigid_body_paths
         if not paths:
+            # Typically reached after a failed ``_build_newton_model_from_clone_plan`` cleared
+            # ``_rigid_body_view_paths`` — surface that the provider will be a no-op so
+            # downstream "frozen visualizer" symptoms have a directly-discoverable cause.
+            self._warn_once(
+                "no-newton-body-paths",
+                "[OvPhysxSceneDataProvider] No Newton body paths available; "
+                "binding setup is a no-op until a successful Newton-model build "
+                "(check earlier logs for build failures).",
+            )
             return
 
         # Filter to prims with RigidBodyAPI: the Newton model exposes joints and
         # articulation-root xforms in its body label list, but the wheel's
         # RIGID_BODY_POSE pattern matcher only accepts ``UsdPhysics.RigidBodyAPI``
-        # prims. Mirrors :meth:`isaaclab_physx.scene_data_providers.PhysxSceneDataProvider._setup_rigid_body_view`.
+        # prims. Mirrors ``PhysxSceneDataProvider._setup_rigid_body_view``.
         rigid_paths: list[str] = []
         if self._stage is not None:
             for path in paths:
@@ -399,17 +414,21 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
 
         The binding exposes ``prim_paths`` in pattern-match (binding-row) order.
         Newton bodies are ordered by ``self._rigid_body_paths``. This helper
-        builds a tensor where entry ``i`` holds the binding row for Newton body
-        ``i``, or ``-1`` when the body is not owned by this binding (e.g. a body
-        path belonging to a different articulation).
+        builds a ``(len(_rigid_body_paths),)`` ``torch.long`` tensor where
+        entry ``i`` holds the binding row for Newton body ``i``, or ``-1`` when
+        this binding does not cover that body (e.g. a body path belonging to a
+        different per-pattern binding). Consumers must mask ``view_idx >= 0``
+        before indexing into the binding's rows.
 
         Unlike the PhysX equivalent (which writes the tensor only when every body resolves),
-        OVPhysX allows partial coverage because multiple bindings (rigid + per-articulation)
-        each own a subset of bodies; consumers mask ``view_idx >= 0`` to drop unresolved rows.
+        OVPhysX allows partial coverage: each per-pattern binding owns a disjoint
+        subset of Newton bodies, so the merge in :meth:`_apply_rigid_binding`
+        iterates all bindings and gathers only the rows each one owns.
 
         Args:
             binding: ovphysx ``TensorBinding`` exposing a ``prim_paths`` attribute.
-            key: Cache key (``"rigid_body_view"`` or ``f"articulation_view::{root_path}"``).
+            key: Cache key — :meth:`_setup_scene_bindings` uses ``f"rigid_view::{pattern}"``
+                where ``pattern`` is the env-wildcard form of the prim path.
         """
         prim_paths = getattr(binding, "prim_paths", None)
         if not prim_paths or not self._rigid_body_paths:
@@ -432,9 +451,16 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
     def _apply_rigid_binding(self, positions, orientations, covered) -> int:
         """Read body poses from each per-pattern ``TT.RIGID_BODY_POSE`` binding.
 
-        Iterates :attr:`_rigid_bindings`, reads each binding's poses into its
-        pre-allocated warp buffer, and scatters rows into the shared merge
-        buffers via the per-binding view-order tensor.
+        Iterates ``self._rigid_bindings``, reads each binding's poses into its
+        pre-allocated warp buffer via ``TensorBinding.read(dst)`` (writes into
+        the caller-provided warp array; requires ``dst.shape == binding.shape``),
+        and scatters rows into the shared merge buffers via the per-binding
+        view-order tensor.
+
+        Each per-binding view-order tensor stores ``-1`` for Newton bodies the
+        binding does not cover; those rows are filtered out per call. Only
+        bodies not already marked in ``covered`` are filled — since each
+        binding's view-order tensor is disjoint, traversal order is irrelevant.
 
         Args:
             positions: ``(num_bodies, 3)`` torch buffer to fill.
@@ -479,9 +505,8 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
     def _apply_xform_poses(self, positions, orientations, covered, xform_mask) -> int:
         """Fill remaining body poses using :class:`~isaaclab.sim.views.FrameView` (USD).
 
-        Mirrors :meth:`isaaclab_physx.scene_data_providers.PhysxSceneDataProvider._apply_xform_poses`
-        exactly — kept inline rather than imported to keep the OVPhysX module free of
-        ``isaaclab_physx`` imports.
+        Mirrors ``PhysxSceneDataProvider._apply_xform_poses`` exactly — kept inline
+        rather than imported to keep the OVPhysX module free of ``isaaclab_physx`` imports.
 
         Args:
             positions: ``(num_bodies, 3)`` torch buffer to fill.
@@ -525,7 +550,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         return count
 
     def _read_poses_from_best_source(self):
-        """Merge pose data from rigid + articulation bindings and FrameView fallback.
+        """Merge pose data from the per-pattern ``TT.RIGID_BODY_POSE`` bindings and FrameView fallback.
 
         Returns:
             ``(positions, orientations, source, xform_mask)`` on success, ``None`` otherwise.
@@ -570,7 +595,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
             return None
 
         active = sum([rigid_count > 0, xform_count > 0])
-        source = "merged" if active > 1 else ("rigid_body" if rigid_count else "xform_view")
+        source = "merged" if active > 1 else ("rigid_body_view" if rigid_count else "xform_view")
         return positions, orientations, source, xform_mask
 
     # ---- Public provider API (skeleton — most methods filled in by later tasks) -----------
@@ -578,7 +603,7 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
     def update(self) -> None:
         """Sync OVPhysX body transforms into the full Newton state.
 
-        Reads body poses from the rigid + articulation bindings (with FrameView
+        Reads body poses from the per-pattern ``TT.RIGID_BODY_POSE`` bindings (with FrameView
         fallback) and writes them into ``newton_state.body_q`` via a single
         Warp kernel launch.
         """
@@ -673,13 +698,20 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
         """Return linear/angular velocities concatenated across per-pattern bindings.
 
         Reads each ``TT.RIGID_BODY_VELOCITY`` binding into its pre-allocated warp
-        buffer, then concatenates rows in binding-creation order. Output is NOT
-        reordered into Newton body order — visualizers that need that alignment
-        should apply ``_view_order_tensors`` themselves.
+        buffer, then concatenates rows in binding-creation order. Returns
+        ``None`` if any binding fails — partial reads would silently shift the
+        row ordering and break the contract that row ``i`` matches the
+        corresponding binding's ``prim_paths[i]``.
+
+        Row order matches the merged ``prim_paths`` of the per-pattern bindings
+        (binding-creation order). Rows are NOT permuted into Newton ``body_q``
+        order; bodies covered only by the FrameView fallback (i.e. without
+        ``UsdPhysics.RigidBodyAPI``) are not represented because
+        ``TT.RIGID_BODY_VELOCITY`` only matches ``RigidBodyAPI`` prims.
 
         Returns:
-            ``{"linear": Tensor[N, 3], "angular": Tensor[N, 3], "source": "rigid_body"}``,
-            or ``None`` when no velocity binding exists.
+            ``{"linear": Tensor[N, 3], "angular": Tensor[N, 3], "source": "rigid_body_view"}``
+            on success; ``None`` when no velocity bindings exist or any read fails.
         """
         if not self._rigid_bindings:
             return None
@@ -695,10 +727,11 @@ class OvPhysxSceneDataProvider(BaseSceneDataProvider):
                     entry["pattern"],
                     exc,
                 )
+                return None
         if not rows:
             return None
         vel = torch.cat(rows, dim=0)
-        return {"linear": vel[:, :3], "angular": vel[:, 3:6], "source": "rigid_body"}
+        return {"linear": vel[:, :3], "angular": vel[:, 3:6], "source": "rigid_body_view"}
 
     def get_contacts(self) -> dict[str, Any] | None:
         """Return contact data for the OVPhysX provider.

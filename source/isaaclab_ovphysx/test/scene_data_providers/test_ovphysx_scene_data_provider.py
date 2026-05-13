@@ -7,10 +7,17 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
+import torch
+from isaaclab_ovphysx import tensor_types as TT
 from isaaclab_ovphysx.scene_data_providers import OvPhysxSceneDataProvider
+
+from isaaclab.cloner import ClonePlan
+
+PROVIDER_MOD = "isaaclab_ovphysx.scene_data_providers.ovphysx_scene_data_provider"
 
 
 def _stage_with_envs(num_envs: int):
@@ -91,16 +98,6 @@ def test_get_newton_model_returns_when_sync_enabled(stub_provider):
 def test_get_contacts_returns_none(stub_provider):
     """Contacts are not implemented; the method returns ``None``."""
     assert stub_provider.get_contacts() is None
-
-
-import sys
-
-import torch
-from isaaclab_ovphysx import tensor_types as TT
-
-from isaaclab.cloner import ClonePlan
-
-PROVIDER_MOD = "isaaclab_ovphysx.scene_data_providers.ovphysx_scene_data_provider"
 
 
 @pytest.fixture
@@ -405,3 +402,201 @@ def test_get_camera_transforms_none_when_stage_none(stub_provider):
     """``None`` stage → ``None`` return."""
     stub_provider._stage = None
     assert stub_provider.get_camera_transforms() is None
+
+
+def test_build_from_clone_plan_skips_unused_source_rows(stub_provider, newton_stub):
+    """All-False mask rows are dropped so prebuild only sees populated prototypes.
+
+    Mirrors the PhysX contract test ``test_build_from_clone_plan_populates_provider_state``:
+    when ``num_prototypes > num_envs`` (or a prototype simply isn't used), the
+    corresponding row is all False and must be skipped before ``prebuild`` is
+    called.
+    """
+    newton_stub.model = SimpleNamespace(
+        body_label=["/World/envs/env_0/Object/A"],
+        articulation_label=[],
+    )
+    plan = ClonePlan(
+        sources=(
+            "/World/envs/env_0/Object",
+            "/World/envs/env_1/Object",
+            "/World/envs/env_0/Unused",  # mask row is all False -> must be dropped.
+        ),
+        destinations=(
+            "/World/envs/env_{}/Object",
+            "/World/envs/env_{}/Object",
+            "/World/envs/env_{}/Unused",
+        ),
+        clone_mask=torch.tensor(
+            [
+                [True, False, True, False],
+                [False, True, False, True],
+                [False, False, False, False],  # unused row.
+            ],
+            dtype=torch.bool,
+        ),
+    )
+    stub_provider._stage = _stage_with_envs(num_envs=4)
+    stub_provider._simulation_context = SimpleNamespace(
+        get_clone_plan=lambda: plan,
+        physics_manager=type("OvPhysxManager", (), {"__name__": "OvPhysxManager"}),
+    )
+    stub_provider._needs_newton_sync = True
+
+    stub_provider._build_newton_model_from_clone_plan()
+
+    assert stub_provider._last_newton_model_build_source == "built"
+    call = newton_stub.calls[0]
+    # The all-False row is dropped -> 2 sources, not 3.
+    assert len(call["sources"]) == 2
+    assert "/World/envs/env_0/Unused" not in call["sources"]
+
+
+def test_build_from_clone_plan_uses_destination_template_for_env_lookup(stub_provider, newton_stub):
+    """Per-env position lookup uses the first destination's template prefix.
+
+    The provider derives the env-level template from ``destinations[0].split("{}")[0] + "{}"``
+    and reads ``xformOp:translate`` off each env prim. Mirrors the PhysX contract test.
+    """
+    newton_stub.model = SimpleNamespace(body_label=["/World/envs/env_0/Object/A"], articulation_label=[])
+    plan = ClonePlan(
+        sources=("/World/envs/env_0/Object",),
+        destinations=("/World/envs/env_{}/Object",),
+        clone_mask=torch.tensor([[True, True]], dtype=torch.bool),
+    )
+
+    # Track which env-prim paths the provider asks the stage for.
+    asked: list[str] = []
+
+    def fake_get_prim(path: str):
+        asked.append(path)
+        return SimpleNamespace(IsValid=lambda: False)
+
+    stub_provider._stage = SimpleNamespace(GetPrimAtPath=fake_get_prim)
+    stub_provider._simulation_context = SimpleNamespace(
+        get_clone_plan=lambda: plan,
+        physics_manager=type("OvPhysxManager", (), {"__name__": "OvPhysxManager"}),
+    )
+    stub_provider._needs_newton_sync = True
+
+    stub_provider._build_newton_model_from_clone_plan()
+
+    # Env-level template is the destination prefix up to the first ``{}``.
+    assert "/World/envs/env_0" in asked
+    assert "/World/envs/env_1" in asked
+
+
+def test_read_poses_returns_none_on_body_count_mismatch(stub_provider, monkeypatch):
+    """``_read_poses_from_best_source`` short-circuits when ``len(_rigid_body_paths) != body_q.shape[0]``.
+
+    Protects the visualizer from launching the Newton-sync kernel against a
+    stale Newton state shape.
+    """
+    stub_provider._rigid_body_paths = ["/World/envs/env_0/Cube", "/World/envs/env_0/Sphere"]
+    # Newton state with WRONG body count.
+    stub_provider._newton_state = SimpleNamespace(body_q=torch.zeros((5, 7)))
+    stub_provider._needs_newton_sync = True
+
+    result = stub_provider._read_poses_from_best_source()
+    assert result is None
+
+
+def test_apply_rigid_binding_filters_negative_view_indices(stub_provider):
+    """``_apply_rigid_binding`` skips rows where the view-order tensor reports ``-1``.
+
+    The ``-1`` sentinel means the binding does not cover that Newton body; the
+    body must remain ``covered=False`` and ``positions``/``orientations`` rows
+    must remain untouched.
+    """
+    stub_provider._rigid_body_paths = ["/World/envs/env_0/Cube", "/World/envs/env_0/Sphere"]
+    stub_provider._device = "cpu"
+
+    # One binding owns row 0 (Cube). Sphere is unowned -> -1.
+    pose_buf = SimpleNamespace()  # not used; binding.read writes into it.
+    pose_data = torch.tensor([[1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0]])
+
+    class FakeBinding:
+        def read(self, dst):
+            # Provider passes its pre-allocated buf; we just stash the data through to_torch override.
+            pass
+
+    binding = FakeBinding()
+
+    # Monkey-patch wp.to_torch via the provider's module to return our pose data.
+    import isaaclab_ovphysx.scene_data_providers.ovphysx_scene_data_provider as sdp_mod
+
+    original_to_torch = sdp_mod.wp.to_torch
+    sdp_mod.wp.to_torch = lambda buf: pose_data  # noqa: E731
+
+    try:
+        stub_provider._rigid_bindings = [
+            {
+                "pattern": "/World/envs/env_*/Cube",
+                "pose": binding,
+                "velocity": None,
+                "pose_buf": pose_buf,
+                "vel_buf": None,
+                "view_key": "rigid_view::cube",
+            }
+        ]
+        # Cube -> row 0; Sphere -> -1 (this binding doesn't own Sphere).
+        stub_provider._view_order_tensors = {
+            "rigid_view::cube": torch.tensor([0, -1], dtype=torch.long),
+        }
+
+        positions = torch.zeros((2, 3))
+        orientations = torch.zeros((2, 4))
+        covered = torch.zeros(2, dtype=torch.bool)
+
+        filled = stub_provider._apply_rigid_binding(positions, orientations, covered)
+
+        assert filled == 1
+        # Cube row filled.
+        assert positions[0].tolist() == [1.0, 2.0, 3.0]
+        assert covered[0].item() is True
+        # Sphere row untouched.
+        assert positions[1].tolist() == [0.0, 0.0, 0.0]
+        assert covered[1].item() is False
+    finally:
+        sdp_mod.wp.to_torch = original_to_torch
+
+
+def test_get_velocities_returns_none_on_partial_failure(stub_provider):
+    """``get_velocities`` returns ``None`` if any binding read fails.
+
+    Partial concatenation would silently shift the row ordering relative to the
+    documented ``prim_paths`` correspondence — the caller cannot detect the
+    drift. We surface failure explicitly instead.
+    """
+    import warp as _wp
+
+    _wp.init()
+    good_buf = _wp.zeros((1, 6), dtype=_wp.float32, device="cpu")
+    bad_buf = _wp.zeros((1, 6), dtype=_wp.float32, device="cpu")
+
+    def good_read(dst):
+        pass
+
+    def bad_read(dst):
+        raise RuntimeError("simulated wheel-side read failure")
+
+    stub_provider._rigid_bindings = [
+        {
+            "pattern": "/World/envs/env_*/Cube",
+            "pose": None,
+            "velocity": SimpleNamespace(read=good_read),
+            "pose_buf": None,
+            "vel_buf": good_buf,
+            "view_key": "rigid_view::cube",
+        },
+        {
+            "pattern": "/World/envs/env_*/Pole",
+            "pose": None,
+            "velocity": SimpleNamespace(read=bad_read),
+            "pose_buf": None,
+            "vel_buf": bad_buf,
+            "view_key": "rigid_view::pole",
+        },
+    ]
+
+    assert stub_provider.get_velocities() is None

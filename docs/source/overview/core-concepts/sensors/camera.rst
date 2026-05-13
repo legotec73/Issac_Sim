@@ -405,7 +405,7 @@ An ``info`` dictionary is available via ``tiled_camera.data.info['instance_id_se
   The ``idToLabels`` dict maps instance ID to USD prim path.
 
 Instance Segmentation
-"""""""""""""""""""""
+~~~~~~~~~~~~~~~~~~~~~
 
 .. figure:: ../../../_static/overview/sensors/camera_instance.jpg
     :align: center

@@ -473,6 +473,12 @@ class OVRTXRenderer(BaseRenderer):
             )
         # Bind the two torch tensors the per-frame PPISP dispatch needs.
         if render_data.ppisp_pipeline is not None:
+            if "rgba" not in output_data:
+                raise ValueError(
+                    "OVRTX renderer ISP requires 'rgba' (or 'rgb', which aliases into rgba) as the"
+                    " LDR output destination, but neither was provided. Add 'rgb' or 'rgba' to"
+                    " Camera.cfg.data_types when isp_cfg is set."
+                )
             render_data._ppisp_hdr_source = output_data.get("rgb_hdr", render_data.hdr_scratch_torch)
             render_data._ppisp_rgba_dest = output_data["rgba"]
 

@@ -176,8 +176,8 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians(renderer_cfg_cls
     with tempfile.TemporaryDirectory(prefix="isaaclab-synth-gauss-") as tmpdir:
         asset_path = make_synthetic_gaussian_usd(f"{tmpdir}/synthetic_gaussians.usda")
         output = _render_scene(asset_path, renderer_cfg=renderer_cfg_cls(), device=device)
-    assert_ppisp_invariants(output["rgb"][0], label="isaac_rtx")
     assert_ppisp_lifts_exposure(output["rgb_hdr"][0], output["rgb"][0], label="isaac_rtx")
+    assert_ppisp_invariants(output["rgb"][0], label="isaac_rtx")
 
 
 @pytest.mark.parametrize("device", ["cuda:0"])
@@ -208,5 +208,5 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_multitile(render
         f"Check that the camera regex {SCENE_CAMERA_REGEX} resolves to all replicated scene cameras."
     )
     for i in range(MULTI_TILE_COUNT):
-        assert_ppisp_invariants(rgb[i], label=f"isaac_rtx tile {i}")
         assert_ppisp_lifts_exposure(rgb_hdr[i], rgb[i], label=f"isaac_rtx tile {i}")
+        assert_ppisp_invariants(rgb[i], label=f"isaac_rtx tile {i}")

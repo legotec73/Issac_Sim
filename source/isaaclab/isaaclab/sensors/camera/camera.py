@@ -497,9 +497,6 @@ class Camera(SensorBase):
                 "\n\tHint: If you need to work with these sensor types, we recommend using their fast counterparts."
                 f"\n\t\tFast counterparts: {fast_common_elements}"
             )
-        # Renderer-side ISP requires an LDR colour output to write into.
-        if cfg.isp_cfg is not None and not any(data_type in ("rgb", "rgba") for data_type in cfg.data_types):
-            raise ValueError("CAMERA ISP requires 'rgb' or 'rgba' as the LDR output target.")
 
     def _create_buffers(self):
         """Create buffers for storing data."""

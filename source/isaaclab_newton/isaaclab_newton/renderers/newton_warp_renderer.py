@@ -102,6 +102,12 @@ class RenderData:
             self.outputs.hdr_color_image = self._from_torch(self.hdr_scratch_torch, dtype=wp.vec3f)
         # Bind the two torch tensors the per-frame PPISP dispatch needs.
         if self.ppisp_pipeline is not None:
+            if "rgba" not in output_data:
+                raise ValueError(
+                    "Newton renderer ISP requires 'rgba' (or 'rgb', which aliases into rgba) as the"
+                    " LDR output destination, but neither was provided. Add 'rgb' or 'rgba' to"
+                    " Camera.cfg.data_types when isp_cfg is set."
+                )
             self._ppisp_hdr_source = output_data.get("rgb_hdr", self.hdr_scratch_torch)
             self._ppisp_rgba_dest = output_data["rgba"]
 

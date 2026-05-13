@@ -324,6 +324,12 @@ class IsaacRtxRenderer(BaseRenderer):
     def set_outputs(self, render_data: IsaacRtxRenderData, output_data: dict[str, torch.Tensor]):
         """Store reference to output buffers for writing during render.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`."""
+        if render_data.ppisp_pipeline is not None and str(RenderBufferKind.RGBA) not in output_data:
+            raise ValueError(
+                "Isaac RTX renderer ISP requires 'rgba' (or 'rgb', which aliases into rgba) as the"
+                " LDR output destination, but neither was provided. Add 'rgb' or 'rgba' to"
+                " Camera.cfg.data_types when isp_cfg is set."
+            )
         render_data.output_data = output_data
         # Allocate an internal HDR scratch buffer when PPISP is composed but
         # the user did not request the raw HDR AOV in ``data_types`` — the

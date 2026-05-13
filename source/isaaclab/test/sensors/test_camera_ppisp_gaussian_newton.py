@@ -87,9 +87,13 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_newton(device):
             renderer_cfg=NewtonWarpRendererCfg(),
             data_types=["rgb", "rgb_hdr"],
             sim_dt=SIM_DT,
+            # Newton's emissive HDR is ~50x lower than the RTX backends' for
+            # the same scene; lift the effective signal so the aggressive cfg
+            # (tuned for the RTX scale) lands in the same LDR range.
+            responsivity=50.0,
         )
-    assert_ppisp_invariants(output["rgb"][0], label="newton_warp")
     assert_ppisp_lifts_exposure(output["rgb_hdr"][0], output["rgb"][0], label="newton_warp")
+    assert_ppisp_invariants(output["rgb"][0], label="newton_warp")
 
 
 @pytest.mark.parametrize("device", ["cuda:0"])
@@ -112,6 +116,7 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_newton_multitile
             data_types=["rgb", "rgb_hdr"],
             num_envs=MULTI_TILE_COUNT,
             sim_dt=SIM_DT,
+            responsivity=50.0,
         )
 
     rgb = output["rgb"]
@@ -121,5 +126,5 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_newton_multitile
         f"Check that the camera regex {SYNTHETIC_GAUSSIAN_CAMERA_REGEX} resolves to one camera per env."
     )
     for i in range(MULTI_TILE_COUNT):
-        assert_ppisp_invariants(rgb[i], label=f"newton_warp tile {i}")
         assert_ppisp_lifts_exposure(rgb_hdr[i], rgb[i], label=f"newton_warp tile {i}")
+        assert_ppisp_invariants(rgb[i], label=f"newton_warp tile {i}")

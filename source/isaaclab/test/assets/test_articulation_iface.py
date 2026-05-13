@@ -20,9 +20,13 @@ import sys
 from unittest.mock import MagicMock
 
 # When running kitless (e.g., ovphysx backend via run_ovphysx.sh), AppLauncher
-# will try to boot Kit and hang. Skip it entirely when LD_PRELOAD is cleared
-# (the signature of run_ovphysx.sh) or when EXP_PATH is not set.
-_kitless = os.environ.get("LD_PRELOAD", "") == "" and "EXP_PATH" not in os.environ
+# will try to boot Kit and hang. Skip it entirely: run_ovphysx.sh sets
+# LD_PRELOAD to the ovphysx libcarb.so, which is the signature of a kitless
+# ovphysx run. Also guard the case where neither LD_PRELOAD nor EXP_PATH is
+# set (bare Python, no Kit at all).
+_kitless = "ovphysx" in os.environ.get("LD_PRELOAD", "") or (
+    os.environ.get("LD_PRELOAD", "") == "" and "EXP_PATH" not in os.environ
+)
 
 if not _kitless:
     from isaaclab.app import AppLauncher
@@ -30,6 +34,19 @@ if not _kitless:
     simulation_app = AppLauncher(headless=True).app
 else:
     simulation_app = None
+    # Stub out the Kit/Omniverse modules that are not present under
+    # run_ovphysx.sh (pxr, carb, omni, omni.kit[.app] are real on PYTHONPATH).
+    # ``omni`` is a real namespace package, so missing submodules also need
+    # to be installed as attributes on it -- ``sys.modules`` alone is not
+    # enough because attribute access on the real ``omni`` won't fall
+    # through to ``sys.modules``.
+    import omni as _omni
+
+    for _mod in ("physics", "physics.tensors", "physx", "timeline", "usd"):
+        _stub = MagicMock()
+        sys.modules[f"omni.{_mod}"] = _stub
+        # Bind the leaf attribute so that ``omni.<leaf>`` resolves.
+        setattr(_omni, _mod.split(".", 1)[0], _stub)
     for _mod in ("isaacsim.core", "isaacsim.core.simulation_manager"):
         sys.modules.setdefault(_mod, MagicMock())
 
@@ -271,19 +288,26 @@ def create_ovphysx_articulation(
     object.__setattr__(articulation, "_num_spatial_tendons", num_spatial_tendons)
 
     # Create ArticulationData
-    data = OvPhysxArticulationData(mock_bindings.bindings, device)
-    data._num_instances = num_instances
-    data._num_joints = num_joints
-    data._num_bodies = num_bodies
-    data._num_fixed_tendons = num_fixed_tendons
-    data._num_spatial_tendons = num_spatial_tendons
+    data = OvPhysxArticulationData(
+        mock_bindings.bindings,
+        device,
+        num_instances=num_instances,
+        num_bodies=num_bodies,
+        num_joints=num_joints,
+        num_fixed_tendons=num_fixed_tendons,
+        num_spatial_tendons=num_spatial_tendons,
+        body_names=body_names,
+        joint_names=joint_names,
+        fixed_tendon_names=fixed_tendon_names,
+        spatial_tendon_names=spatial_tendon_names,
+    )
     data._is_fixed_base = False
-    data.body_names = body_names
-    data.joint_names = joint_names
-    data.fixed_tendon_names = fixed_tendon_names
-    data.spatial_tendon_names = spatial_tendon_names
-    data._create_buffers()
     object.__setattr__(articulation, "_data", data)
+
+    # Allocate the articulation-side index/mask caches and wrench buffer that
+    # _initialize_impl would normally populate.  Wrench composers created here
+    # are immediately overwritten by the mocks below.
+    articulation._create_buffers()
 
     # Wrench composers
     mock_inst_wrench = MockWrenchComposer(articulation)

@@ -31,6 +31,8 @@ from .isaac_rtx_renderer_utils import ensure_isaac_rtx_render_update, ensure_rtx
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from isaaclab_ppisp import PpispPipeline
+
     from isaaclab.sensors.camera.camera_data import CameraData
 
 from .isaac_rtx_renderer_cfg import IsaacRtxRendererCfg
@@ -75,6 +77,12 @@ class IsaacRtxRenderData:
     output_data: dict[str, torch.Tensor] | None = None
     spec: CameraRenderSpec | None = None
     renderer_info: dict[str, Any] = field(default_factory=dict)
+    ppisp_pipeline: PpispPipeline | None = None
+    """Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set."""
+    hdr_scratch: torch.Tensor | None = None
+    """Internal HDR scratch buffer allocated when the user did not request
+    ``"rgb_hdr"`` in ``data_types`` but the PPISP pipeline still needs
+    somewhere to receive the HDR AOV before LDR conversion."""
 
 
 class IsaacRtxRenderer(BaseRenderer):
@@ -94,6 +102,25 @@ class IsaacRtxRenderer(BaseRenderer):
         ensure_rtx_hydra_engine_attached()
         # ``/isaaclab/render/rtx_sensors`` is owned by ``Camera.__init__`` (must be set pre-``sim.reset()``).
 
+    def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
+        """Resolve the camera's PPISP cfg and apply RTX-specific USD overrides.
+
+        First resolves ``spec.cfg.isp_cfg`` (sentinel discovery + normalization)
+        via :func:`isaaclab_ppisp.resolve_and_normalize` so :mod:`isaaclab` does
+        not need to know about PPISP. Then, when an ISP is configured, pins
+        ``exposure:*`` to neutral and applies ``OmniRtxCameraExposureAPI_1`` so
+        RTX's physical-camera exposure model does not compound on top of the
+        ISP. Without an ISP, the camera prim's authored exposure is left alone.
+        """
+        if not spec.camera_prim_paths:
+            return
+        from isaaclab_ppisp import apply_rtx_exposure_overrides, resolve_and_normalize
+
+        spec.cfg.isp_cfg = resolve_and_normalize(spec.cfg.isp_cfg, stage, spec.camera_prim_paths[0])
+        if spec.cfg.isp_cfg is None:
+            return
+        apply_rtx_exposure_overrides(stage, list(spec.camera_prim_paths))
+
     def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
         """Publish the per-output Replicator layout this RTX backend writes.
 
@@ -109,6 +136,7 @@ class IsaacRtxRenderer(BaseRenderer):
             # ``Camera`` aliases ``rgb`` as a view into ``rgba`` storage.
             RenderBufferKind.RGBA: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.RGB: RenderBufferSpec(3, torch.uint8),
+            RenderBufferKind.RGB_HDR: RenderBufferSpec(3, torch.float32),
             RenderBufferKind.DEPTH: RenderBufferSpec(1, torch.float32),
             RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, torch.float32),
             RenderBufferKind.DISTANCE_TO_CAMERA: RenderBufferSpec(1, torch.float32),
@@ -211,8 +239,19 @@ class IsaacRtxRenderer(BaseRenderer):
         annotators = {}
         for annotator_type in spec.cfg.data_types:
             if annotator_type == "rgba" or annotator_type == "rgb":
-                annotator = rep.AnnotatorRegistry.get_annotator("rgb", device=spec.device, do_array_copy=False)
-                annotators["rgba"] = annotator
+                if spec.cfg.isp_cfg is not None:
+                    if str(RenderBufferKind.RGB_HDR) not in annotators:
+                        annotator = rep.AnnotatorRegistry.get_annotator(
+                            "HdrColor", device=spec.device, do_array_copy=False
+                        )
+                        annotators[str(RenderBufferKind.RGB_HDR)] = annotator
+                else:
+                    annotator = rep.AnnotatorRegistry.get_annotator("rgb", device=spec.device, do_array_copy=False)
+                    annotators["rgba"] = annotator
+            elif annotator_type == str(RenderBufferKind.RGB_HDR):
+                if str(RenderBufferKind.RGB_HDR) not in annotators:
+                    annotator = rep.AnnotatorRegistry.get_annotator("HdrColor", device=spec.device, do_array_copy=False)
+                    annotators[str(RenderBufferKind.RGB_HDR)] = annotator
             elif annotator_type == "albedo":
                 # TODO: this is a temporary solution because replicator has not exposed the annotator yet
                 # once it's exposed, we can remove this
@@ -258,10 +297,17 @@ class IsaacRtxRenderer(BaseRenderer):
         for annotator in annotators.values():
             annotator.attach(render_product_paths)
 
+        ppisp_pipeline = None
+        if spec.cfg.isp_cfg is not None:
+            from isaaclab_ppisp import PpispPipeline
+
+            ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg, stage=stage)
+
         return IsaacRtxRenderData(
             annotators=annotators,
             render_product_paths=render_product_paths,
             spec=spec,
+            ppisp_pipeline=ppisp_pipeline,
         )
 
     def _resolve_simple_shading_mode(self, spec: CameraRenderSpec) -> int | None:
@@ -280,7 +326,26 @@ class IsaacRtxRenderer(BaseRenderer):
     def set_outputs(self, render_data: IsaacRtxRenderData, output_data: dict[str, torch.Tensor]):
         """Store reference to output buffers for writing during render.
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`."""
+        if render_data.ppisp_pipeline is not None and str(RenderBufferKind.RGBA) not in output_data:
+            raise ValueError(
+                "Isaac RTX renderer ISP requires 'rgba' (or 'rgb', which aliases into rgba) as the"
+                " LDR output destination, but neither was provided. Add 'rgb' or 'rgba' to"
+                " Camera.cfg.data_types when isp_cfg is set."
+            )
         render_data.output_data = output_data
+        # Allocate an internal HDR scratch buffer when PPISP is composed but
+        # the user did not request the raw HDR AOV in ``data_types`` — the
+        # PPISP kernel still needs somewhere to receive the HDR annotator
+        # output before LDR conversion.
+        if render_data.ppisp_pipeline is not None and str(RenderBufferKind.RGB_HDR) not in output_data:
+            spec = render_data.spec
+            assert spec is not None
+            hdr_spec = self.supported_output_types()[RenderBufferKind.RGB_HDR]
+            render_data.hdr_scratch = torch.zeros(
+                (spec.num_instances, spec.cfg.height, spec.cfg.width, hdr_spec.channels),
+                dtype=hdr_spec.dtype,
+                device=spec.device,
+            ).contiguous()
 
     def update_transforms(self) -> None:
         """No-op for Isaac RTX - uses USD scene directly.
@@ -363,14 +428,25 @@ class IsaacRtxRenderer(BaseRenderer):
                 tiled_data_buffer = tiled_data_buffer[:, :, :3].contiguous()
             if data_type in SIMPLE_SHADING_MODES:
                 tiled_data_buffer = tiled_data_buffer[:, :, :3].contiguous()
+            if data_type == RenderBufferKind.RGB_HDR:
+                tiled_data_buffer = tiled_data_buffer[:, :, :3].contiguous()
+
+            # The HDR annotator's destination is the user-visible ``output_data["rgb_hdr"]``
+            # when they requested it explicitly; otherwise the renderer's internal
+            # scratch buffer that the PPISP pipeline reads.
+            if data_type == str(RenderBufferKind.RGB_HDR) and data_type not in output_data:
+                dest_tensor = render_data.hdr_scratch
+            else:
+                dest_tensor = output_data[data_type]
+            assert dest_tensor is not None
 
             wp.launch(
                 kernel=reshape_tiled_image,
                 dim=(view_count, cfg.height, cfg.width),
                 inputs=[
                     tiled_data_buffer.flatten(),
-                    wp.from_torch(output_data[data_type]),
-                    *list(output_data[data_type].shape[1:]),
+                    wp.from_torch(dest_tensor),
+                    *list(dest_tensor.shape[1:]),
                     num_tiles_x,
                 ],
                 device=device,
@@ -395,6 +471,13 @@ class IsaacRtxRenderer(BaseRenderer):
                 output_data[data_type][torch.isinf(output_data[data_type])] = (
                     0.0 if self.cfg.depth_clipping_behavior == "zero" else cfg.spawn.clipping_range[1]
                 )
+
+        # Post-render PPISP: HDR scene-linear → LDR RGBA. The camera enforces
+        # that ``rgba`` (or ``rgb`` aliasing into it) is present when an ISP is
+        # configured, so writing to ``output_data["rgba"]`` is safe.
+        if render_data.ppisp_pipeline is not None:
+            hdr_source = output_data.get(str(RenderBufferKind.RGB_HDR), render_data.hdr_scratch)
+            render_data.ppisp_pipeline.apply(hdr_source, output_data[str(RenderBufferKind.RGBA)])
 
     def read_output(self, render_data: IsaacRtxRenderData, camera_data: CameraData) -> None:
         """Populate per-output metadata collected during render(). Pixel data already written in render().

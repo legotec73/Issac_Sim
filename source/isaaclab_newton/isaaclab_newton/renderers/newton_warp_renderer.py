@@ -23,6 +23,8 @@ from isaaclab.utils.math import convert_camera_frame_orientation_convention
 from .newton_warp_renderer_cfg import NewtonWarpRendererCfg
 
 if TYPE_CHECKING:
+    from isaaclab_ppisp import PpispPipeline
+
     from isaaclab.physics import BaseSceneDataProvider
     from isaaclab.sensors.camera.camera_data import CameraData
 
@@ -36,6 +38,7 @@ class RenderData:
     @dataclass
     class CameraOutputs:
         color_image: wp.array(dtype=wp.uint32, ndim=4) = None
+        hdr_color_image: wp.array(dtype=wp.vec3f, ndim=4) = None
         albedo_image: wp.array(dtype=wp.uint32, ndim=4) = None
         depth_image: wp.array(dtype=wp.float32, ndim=4) = None
         normals_image: wp.array(dtype=wp.vec3f, ndim=4) = None
@@ -51,11 +54,29 @@ class RenderData:
         self.outputs = RenderData.CameraOutputs()
         self.width = getattr(spec.cfg, "width", 100)
         self.height = getattr(spec.cfg, "height", 100)
+        # Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
+        # ``isp_cfg`` is already fully normalised by Camera by the time it reaches here.
+        self.ppisp_pipeline: PpispPipeline | None = None
+        if spec.cfg.isp_cfg is not None:
+            from isaaclab_ppisp import PpispPipeline
+
+            self.ppisp_pipeline = PpispPipeline(spec.cfg.isp_cfg)
+        self.hdr_scratch_torch: torch.Tensor | None = None
+        """Internal HDR scratch torch tensor allocated when PPISP is composed but
+        the user did not request ``"rgb_hdr"`` in ``data_types``."""
+        self._ppisp_hdr_source: torch.Tensor | None = None
+        """PPISP HDR source bound once in :meth:`set_outputs` from the caller's
+        ``rgb_hdr`` output or :attr:`hdr_scratch_torch`."""
+        self._ppisp_rgba_dest: torch.Tensor | None = None
+        """PPISP LDR destination bound once in :meth:`set_outputs` from the
+        caller's ``rgba`` output."""
 
     def set_outputs(self, output_data: dict[str, torch.Tensor]):
         for output_name, tensor_data in output_data.items():
             if output_name == RenderBufferKind.RGBA:
                 self.outputs.color_image = self._from_torch(tensor_data, dtype=wp.uint32)
+            elif output_name == RenderBufferKind.RGB_HDR:
+                self.outputs.hdr_color_image = self._from_torch(tensor_data, dtype=wp.vec3f)
             elif output_name == RenderBufferKind.ALBEDO:
                 self.outputs.albedo_image = self._from_torch(tensor_data, dtype=wp.uint32)
             elif output_name == RenderBufferKind.DEPTH:
@@ -68,10 +89,33 @@ class RenderData:
                 pass
             else:
                 logger.warning(f"NewtonWarpRenderer - output type {output_name} is not yet supported")
+        # When PPISP is composed but the user did not request the raw HDR AOV,
+        # allocate an internal HDR scratch torch tensor and route it as the
+        # Newton sensor's ``hdr_color_image`` so the renderer fills it directly.
+        if self.ppisp_pipeline is not None and self.outputs.hdr_color_image is None:
+            ref_tensor = next(iter(output_data.values()))
+            self.hdr_scratch_torch = torch.zeros(
+                (self.newton_sensor.model.world_count, self.height, self.width, 3),
+                dtype=torch.float32,
+                device=ref_tensor.device,
+            ).contiguous()
+            self.outputs.hdr_color_image = self._from_torch(self.hdr_scratch_torch, dtype=wp.vec3f)
+        # Bind the two torch tensors the per-frame PPISP dispatch needs.
+        if self.ppisp_pipeline is not None:
+            if "rgba" not in output_data:
+                raise ValueError(
+                    "Newton renderer ISP requires 'rgba' (or 'rgb', which aliases into rgba) as the"
+                    " LDR output destination, but neither was provided. Add 'rgb' or 'rgba' to"
+                    " Camera.cfg.data_types when isp_cfg is set."
+                )
+            self._ppisp_hdr_source = output_data.get("rgb_hdr", self.hdr_scratch_torch)
+            self._ppisp_rgba_dest = output_data["rgba"]
 
     def get_output(self, output_name: str) -> wp.array:
         if output_name == RenderBufferKind.RGBA:
             return self.outputs.color_image
+        elif output_name == RenderBufferKind.RGB_HDR:
+            return self.outputs.hdr_color_image
         elif output_name == RenderBufferKind.ALBEDO:
             return self.outputs.albedo_image
         elif output_name == RenderBufferKind.DEPTH:
@@ -199,11 +243,25 @@ class NewtonWarpRenderer(BaseRenderer):
         return {
             RenderBufferKind.RGBA: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.RGB: RenderBufferSpec(3, torch.uint8),
+            RenderBufferKind.RGB_HDR: RenderBufferSpec(3, torch.float32),
             RenderBufferKind.ALBEDO: RenderBufferSpec(4, torch.uint8),
             RenderBufferKind.DEPTH: RenderBufferSpec(1, torch.float32),
             RenderBufferKind.NORMALS: RenderBufferSpec(3, torch.float32),
             RenderBufferKind.INSTANCE_SEGMENTATION_FAST: seg_spec,
         }
+
+    def prepare_cameras(self, stage: Any, spec: CameraRenderSpec) -> None:
+        """Resolve the camera's PPISP cfg before rendering.
+
+        :mod:`isaaclab.sensors.camera` does not depend on PPISP; the renderer
+        owns the sentinel-resolution + cfg-normalization step. Newton has no
+        USD-side overrides to author beyond this.
+        """
+        if not spec.camera_prim_paths:
+            return
+        from isaaclab_ppisp import resolve_and_normalize
+
+        spec.cfg.isp_cfg = resolve_and_normalize(spec.cfg.isp_cfg, stage, spec.camera_prim_paths[0])
 
     def prepare_stage(self, stage: Any, num_envs: int) -> None:
         """No-op for Newton Warp - uses Newton scene directly without stage export.
@@ -243,6 +301,7 @@ class NewtonWarpRenderer(BaseRenderer):
             render_data.camera_transforms,
             render_data.camera_rays,
             color_image=render_data.outputs.color_image,
+            hdr_color_image=render_data.outputs.hdr_color_image,
             albedo_image=render_data.outputs.albedo_image,
             depth_image=render_data.outputs.depth_image,
             normal_image=render_data.outputs.normals_image,
@@ -250,6 +309,14 @@ class NewtonWarpRenderer(BaseRenderer):
             # ARGB 93% gray to improve visibility of dark objects and align with RTX renderer background
             clear_data=newton.sensors.SensorTiledCamera.ClearData(clear_color=0xFFEEEEEE),
         )
+
+        # Post-render PPISP: HDR scene-linear → LDR RGBA. Source/destination
+        # tensors were bound once in ``set_outputs``.
+        if render_data.ppisp_pipeline is not None:
+            render_data.ppisp_pipeline.apply(
+                render_data._ppisp_hdr_source,
+                render_data._ppisp_rgba_dest,
+            )
 
     def read_output(self, render_data: RenderData, camera_data: CameraData) -> None:
         """Copy rendered outputs to the camera data buffers.

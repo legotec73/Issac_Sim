@@ -5,6 +5,8 @@
 
 """Configuration for Isaac RTX (Replicator) Renderer."""
 
+from __future__ import annotations
+
 from typing import Literal
 
 from isaaclab.renderers.renderer_cfg import RendererCfg

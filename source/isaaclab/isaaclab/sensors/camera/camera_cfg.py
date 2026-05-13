@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import MISSING, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from isaaclab.renderers import RendererCfg
 from isaaclab.sim import FisheyeCameraCfg, PinholeCameraCfg
 from isaaclab.utils import configclass
 
 from ..sensor_base_cfg import SensorBaseCfg
+from .camera_isp import CameraISPMode
 
 if TYPE_CHECKING:
     from .camera import Camera
@@ -191,6 +192,21 @@ class CameraCfg(SensorBaseCfg):
 
     renderer_cfg: RendererCfg = field(default_factory=RendererCfg)
     """Renderer configuration for camera sensor."""
+
+    isp_cfg: Any | CameraISPMode | None = CameraISPMode.AUTO_ANY
+    """Post-render ISP cfg applied by the renderer backend after it produces HDR output.
+
+    Accepted values:
+
+    * ``None`` — ISP disabled.
+    * A :class:`CameraISPMode` sentinel — the renderer backend walks the USD stage to
+      discover an ISP shader (e.g. via the :mod:`isaaclab_ppisp` package).
+    * A concrete ISP cfg dataclass (e.g. :class:`isaaclab_ppisp.PpispCfg`) — used directly.
+
+    :mod:`isaaclab.sensors.camera` does not depend on any ISP implementation; the
+    annotation is intentionally loose (``Any``) so the sensor layer can carry the
+    cfg through to a renderer that knows what to do with it.
+    """
 
     def __post_init__(self):
         """Forward deprecated RTX-flavored fields onto :attr:`renderer_cfg`.

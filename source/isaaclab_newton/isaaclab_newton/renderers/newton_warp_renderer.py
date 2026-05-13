@@ -54,8 +54,6 @@ class RenderData:
         self.outputs = RenderData.CameraOutputs()
         self.width = getattr(spec.cfg, "width", 100)
         self.height = getattr(spec.cfg, "height", 100)
-        self.output_data: dict[str, torch.Tensor] | None = None
-        """Caller-owned torch output tensors; kept for the PPISP dispatch (which needs torch refs)."""
         # Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
         # ``isp_cfg`` is already fully normalised by Camera by the time it reaches here.
         self.ppisp_pipeline: PpispPipeline | None = None
@@ -66,9 +64,14 @@ class RenderData:
         self.hdr_scratch_torch: torch.Tensor | None = None
         """Internal HDR scratch torch tensor allocated when PPISP is composed but
         the user did not request ``"rgb_hdr"`` in ``data_types``."""
+        self._ppisp_hdr_source: torch.Tensor | None = None
+        """PPISP HDR source bound once in :meth:`set_outputs` from the caller's
+        ``rgb_hdr`` output or :attr:`hdr_scratch_torch`."""
+        self._ppisp_rgba_dest: torch.Tensor | None = None
+        """PPISP LDR destination bound once in :meth:`set_outputs` from the
+        caller's ``rgba`` output."""
 
     def set_outputs(self, output_data: dict[str, torch.Tensor]):
-        self.output_data = output_data
         for output_name, tensor_data in output_data.items():
             if output_name == RenderBufferKind.RGBA:
                 self.outputs.color_image = self._from_torch(tensor_data, dtype=wp.uint32)
@@ -97,6 +100,10 @@ class RenderData:
                 device=ref_tensor.device,
             ).contiguous()
             self.outputs.hdr_color_image = self._from_torch(self.hdr_scratch_torch, dtype=wp.vec3f)
+        # Bind the two torch tensors the per-frame PPISP dispatch needs.
+        if self.ppisp_pipeline is not None:
+            self._ppisp_hdr_source = output_data.get("rgb_hdr", self.hdr_scratch_torch)
+            self._ppisp_rgba_dest = output_data["rgba"]
 
     def get_output(self, output_name: str) -> wp.array:
         if output_name == RenderBufferKind.RGBA:
@@ -295,12 +302,13 @@ class NewtonWarpRenderer(BaseRenderer):
             clear_data=newton.sensors.SensorTiledCamera.ClearData(clear_color=0xFFEEEEEE),
         )
 
-        # Post-render PPISP: HDR scene-linear → LDR RGBA. The camera enforces
-        # that ``rgba`` (or ``rgb`` aliasing into it) is present when an ISP is
-        # configured, so writing to ``output_data["rgba"]`` is safe.
-        if render_data.ppisp_pipeline is not None and render_data.output_data is not None:
-            hdr_source = render_data.output_data.get("rgb_hdr", render_data.hdr_scratch_torch)
-            render_data.ppisp_pipeline.apply(hdr_source, render_data.output_data["rgba"])
+        # Post-render PPISP: HDR scene-linear → LDR RGBA. Source/destination
+        # tensors were bound once in ``set_outputs``.
+        if render_data.ppisp_pipeline is not None:
+            render_data.ppisp_pipeline.apply(
+                render_data._ppisp_hdr_source,
+                render_data._ppisp_rgba_dest,
+            )
 
     def read_output(self, render_data: RenderData, camera_data: CameraData) -> None:
         """Copy rendered outputs to the camera data buffers.

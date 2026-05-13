@@ -123,8 +123,6 @@ class OVRTXRenderData:
         self.num_cols = math.ceil(math.sqrt(self.num_envs))
         self.num_rows = math.ceil(self.num_envs / self.num_cols)
         self.warp_buffers: dict[str, wp.array] = {}
-        self.output_data: dict[str, torch.Tensor] | None = None
-        """Caller-owned torch output tensors; kept for the PPISP dispatch (which needs torch refs)."""
         # Post-render PPISP pipeline composed when ``spec.cfg.isp_cfg`` is set.
         # ``isp_cfg`` is already fully normalised by the time it reaches here (Camera does it).
         self.ppisp_pipeline: PpispPipeline | None = None
@@ -135,6 +133,12 @@ class OVRTXRenderData:
         self.hdr_scratch_torch: torch.Tensor | None = None
         """Internal HDR scratch torch tensor allocated when PPISP is composed but
         the user did not request ``"rgb_hdr"`` in ``data_types``."""
+        self._ppisp_hdr_source: torch.Tensor | None = None
+        """PPISP HDR source bound once in :meth:`OVRTXRenderer.set_outputs` from the
+        caller's ``rgb_hdr`` output or :attr:`hdr_scratch_torch`."""
+        self._ppisp_rgba_dest: torch.Tensor | None = None
+        """PPISP LDR destination bound once in :meth:`OVRTXRenderer.set_outputs`
+        from the caller's ``rgba`` output."""
 
 
 class OVRTXRenderer(BaseRenderer):
@@ -424,7 +428,6 @@ class OVRTXRenderer(BaseRenderer):
 
         See :meth:`~isaaclab.renderers.base_renderer.BaseRenderer.set_outputs`.
         """
-        render_data.output_data = output_data
         render_data.warp_buffers = {}
         for name, tensor in output_data.items():
             if not tensor.is_contiguous():
@@ -468,6 +471,10 @@ class OVRTXRenderer(BaseRenderer):
                 device=torch_array.device,
                 copy=False,
             )
+        # Bind the two torch tensors the per-frame PPISP dispatch needs.
+        if render_data.ppisp_pipeline is not None:
+            render_data._ppisp_hdr_source = output_data.get("rgb_hdr", render_data.hdr_scratch_torch)
+            render_data._ppisp_rgba_dest = output_data["rgba"]
 
     def update_transforms(self) -> None:
         """Sync physics objects to OVRTX."""
@@ -714,12 +721,13 @@ class OVRTXRenderer(BaseRenderer):
                     render_data.warp_buffers,
                 )
 
-            # Post-render PPISP: HDR scene-linear → LDR RGBA. The camera enforces
-            # that ``rgba`` (or ``rgb`` aliasing into it) is present when an ISP
-            # is configured, so writing to ``output_data["rgba"]`` is safe.
-            if render_data.ppisp_pipeline is not None and render_data.output_data is not None:
-                hdr_source = render_data.output_data.get("rgb_hdr", render_data.hdr_scratch_torch)
-                render_data.ppisp_pipeline.apply(hdr_source, render_data.output_data["rgba"])
+            # Post-render PPISP: HDR scene-linear → LDR RGBA. Source/destination
+            # tensors were bound once in ``set_outputs``.
+            if render_data.ppisp_pipeline is not None:
+                render_data.ppisp_pipeline.apply(
+                    render_data._ppisp_hdr_source,
+                    render_data._ppisp_rgba_dest,
+                )
         except Exception as e:
             logger.warning("OVRTX rendering failed: %s", e, exc_info=True)
 

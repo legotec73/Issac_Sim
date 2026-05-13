@@ -220,7 +220,7 @@ def make_synthetic_gaussian_usd(path: str, scene: SyntheticGaussianScene | None 
 # ``r`` is normalised by ``max(W, H)``. With this value the corner of a square
 # frame (``r^2 = 0.5``) attenuates by ``factor = 1 + (-1.5)(0.5) = 0.25``, i.e.
 # corners drop to ~25% of center intensity. Visible but not fully black.
-_AGGRESSIVE_VIGNETTING_ALPHA1 = -1.5
+_AGGRESSIVE_VIGNETTING_ALPHA1 = -1.8
 
 # A clearly-visible 2-stop exposure boost (input × 4) so the wrapper output is
 # meaningfully brighter than the raw HDR magnitude even before any other step.
@@ -235,7 +235,7 @@ def make_aggressive_ppisp_cfg() -> PpispCfg:
     test can check semantic invariants of the wrapper PPISP pipeline:
 
     * **Exposure**: ``exposureOffset = +2`` (input × 4) — visible mean shift.
-    * **Vignetting**: per-channel ``alpha1 = -1.5`` — corners drop to ~25% of
+    * **Vignetting**: per-channel ``alpha1 = -1.8`` — corners drop to ~0% of
       center intensity for a square frame. Slight per-channel imbalance
       (R < G < B in alpha2) produces a non-uniform corner colour cast.
     * **Color homography**: ``red_latent`` pulls the red anchor outward and
@@ -293,7 +293,7 @@ def assert_ppisp_invariants(
     rgb_tile: torch.Tensor,
     *,
     patch: int = 16,
-    vignetting_corner_ratio_max: float = 0.6,
+    vignetting_corner_ratio_max: float = 0.5,
     label: str = "",
 ) -> None:
     """Assert the four PPISP signatures expected from :func:`make_aggressive_ppisp_cfg`
@@ -301,9 +301,9 @@ def assert_ppisp_invariants(
 
     1. Non-degenerate frame: ``5 < mean < 250``.
     2. Vignetting: each of the 4 corner patches is below
-       ``vignetting_corner_ratio_max`` times the center patch (``alpha1=-1.5``
-       drives corners to ~25% of center; the default threshold leaves headroom
-       for averaging-window edge pixels).
+       ``vignetting_corner_ratio_max`` times the center patch (``alpha1=-1.8``
+       drives the pre-CRF corner factor to ~0; after CRF compression the
+       per-renderer corner/center ratio sits well below 0.5).
     3. Exposure: center patch mean > 100 (the +2 stop boost lifts a
        near-unit-magnitude HDR center well into the upper half of [0, 255]).
     4. CRF clamping: output stays in ``[0, 255]`` (also catches NaNs implicitly).

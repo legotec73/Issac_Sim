@@ -46,6 +46,10 @@ def _make_camera_cfg(data_types: list[str]) -> CameraCfg:
 def _make_ovrtx_render_data() -> OVRTXRenderData:
     rd = OVRTXRenderData.__new__(OVRTXRenderData)
     rd.warp_buffers = {}
+    rd.ppisp_pipeline = None
+    rd.hdr_scratch_torch = None
+    rd._ppisp_hdr_source = None
+    rd._ppisp_rgba_dest = None
     return rd
 
 

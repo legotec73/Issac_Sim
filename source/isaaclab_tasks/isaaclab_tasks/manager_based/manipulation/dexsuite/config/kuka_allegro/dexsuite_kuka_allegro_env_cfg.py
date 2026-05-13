@@ -18,6 +18,7 @@ from ... import mdp
 from .camera_cfg import (
     BaseTiledCameraCfg,
     DuoCameraObservationsCfg,
+    ResNetSingleCameraObservationsCfg,
     SingleCameraObservationsCfg,
     StateObservationCfg,
     WristTiledCameraCfg,
@@ -54,6 +55,7 @@ class KukaAllegroSceneCfg(PresetCfg):
 
     default = KukaAllegroSceneCfg(num_envs=4096, env_spacing=3, replicate_physics=True)
     single_camera = default.replace(base_camera=BaseTiledCameraCfg())
+    resnet_single_camera = single_camera
     duo_camera = default.replace(base_camera=BaseTiledCameraCfg(), wrist_camera=WristTiledCameraCfg())
 
 
@@ -98,6 +100,7 @@ class KukaAllegroObservationCfg(PresetCfg):
     state = StateObservationCfg()
     single_camera = SingleCameraObservationsCfg()
     duo_camera = DuoCameraObservationsCfg()
+    resnet_single_camera = ResNetSingleCameraObservationsCfg()
     default = state
 
 

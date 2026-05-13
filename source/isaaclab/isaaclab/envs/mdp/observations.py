@@ -478,6 +478,7 @@ class image_features(ManagerTermBase):
         self.model_zoo_cfg: dict = cfg.params.get("model_zoo_cfg")  # type: ignore
         self.model_name: str = cfg.params.get("model_name", "resnet18")  # type: ignore
         self.model_device: str = cfg.params.get("model_device", env.device)  # type: ignore
+        self.freeze: bool = cfg.params.get("freeze", True)  # type: ignore
 
         # List of Theia models - These are configured through `_prepare_theia_transformer_model` function
         default_theia_models = [
@@ -505,7 +506,7 @@ class image_features(ManagerTermBase):
             if self.model_name in default_theia_models:
                 model_config = self._prepare_theia_transformer_model(self.model_name, self.model_device)
             elif self.model_name in default_resnet_models:
-                model_config = self._prepare_resnet_model(self.model_name, self.model_device)
+                model_config = self._prepare_resnet_model(self.model_name, self.model_device, self.freeze)
             else:
                 raise ValueError(
                     f"Model name '{self.model_name}' not found in the default model zoo configuration."
@@ -535,6 +536,7 @@ class image_features(ManagerTermBase):
         model_zoo_cfg: dict | None = None,
         model_name: str = "resnet18",
         model_device: str | None = None,
+        freeze: bool = True,
         inference_kwargs: dict | None = None,
     ) -> torch.Tensor:
         # obtain the images from the sensor
@@ -550,8 +552,11 @@ class image_features(ManagerTermBase):
         # forward the images through the model
         features = self._inference_fn(self._model, image_data, **(inference_kwargs or {}))
 
+        if self.freeze:
+            features = features.detach()
+
         # move the features back to the image device
-        return features.detach().to(image_device)
+        return features.to(image_device)
 
     """
     Helper functions.
@@ -600,56 +605,24 @@ class image_features(ManagerTermBase):
         # return the model, preprocess and inference functions
         return {"model": _load_model, "inference": _inference}
 
-    def _prepare_resnet_model(self, model_name: str, model_device: str) -> dict:
-        """Prepare the ResNet model for inference.
+    def _prepare_resnet_model(self, model_name: str, model_device: str, freeze: bool = True) -> dict:
+        """Prepare the ResNet model for feature extraction.
+
+        Delegates to :func:`isaaclab.envs.mdp.resnet_utils.prepare_resnet_model`.
+        The FC classification layer is removed; when ``freeze=True`` (default) the
+        model is set to eval mode and inference runs inside :func:`torch.no_grad`.
 
         Args:
-            model_name: The name of the ResNet model to prepare.
-            model_device: The device to store and infer the model on.
+            model_name: ResNet variant (``"resnet18"``, ``"resnet34"``, ``"resnet50"``, ``"resnet101"``).
+            model_device: Device to place the model on.
+            freeze: Whether to freeze the model for inference. Defaults to ``True``.
 
         Returns:
-            A dictionary containing the model and inference functions.
+            Dict with ``"model"`` and ``"inference"`` callables.
         """
-        from torchvision import models
+        from isaaclab.envs.mdp import resnet_utils
 
-        def _load_model() -> torch.nn.Module:
-            """Load the ResNet model."""
-            # map the model name to the weights
-            resnet_weights = {
-                "resnet18": "ResNet18_Weights.IMAGENET1K_V1",
-                "resnet34": "ResNet34_Weights.IMAGENET1K_V1",
-                "resnet50": "ResNet50_Weights.IMAGENET1K_V1",
-                "resnet101": "ResNet101_Weights.IMAGENET1K_V1",
-            }
-
-            # load the model
-            model = getattr(models, model_name)(weights=resnet_weights[model_name]).eval()
-            return model.to(model_device)
-
-        def _inference(model, images: torch.Tensor) -> torch.Tensor:
-            """Inference the ResNet model.
-
-            Args:
-                model: The ResNet model.
-                images: The preprocessed image tensor. Shape is (num_envs, channel, height, width).
-
-            Returns:
-                The extracted features tensor. Shape is (num_envs, feature_dim).
-            """
-            # move the image to the model device
-            image_proc = images.to(model_device)
-            # permute the image to (num_envs, channel, height, width)
-            image_proc = image_proc.permute(0, 3, 1, 2).float() / 255.0
-            # normalize the image
-            mean = torch.tensor([0.485, 0.456, 0.406], device=model_device).view(1, 3, 1, 1)
-            std = torch.tensor([0.229, 0.224, 0.225], device=model_device).view(1, 3, 1, 1)
-            image_proc = (image_proc - mean) / std
-
-            # forward the image through the model
-            return model(image_proc)
-
-        # return the model, preprocess and inference functions
-        return {"model": _load_model, "inference": _inference}
+        return resnet_utils.prepare_resnet_model(model_name, model_device, freeze=freeze)
 
 
 """

@@ -25,7 +25,6 @@ import omni.kit.app
 import isaaclab.sim as sim_utils
 from isaaclab.sim import SimulationCfg, SimulationContext
 from isaaclab.sim.converters import UrdfConverter, UrdfConverterCfg
-from isaaclab.sim.converters.urdf_utils import merge_fixed_joints
 
 
 # Create a fixture for setup and teardown
@@ -184,6 +183,8 @@ def test_merge_fixed_joints_xml():
         manager.set_extension_enabled_immediate("isaacsim.asset.importer.urdf", True)
     extension_id = manager.get_enabled_extension_id("isaacsim.asset.importer.urdf")
     extension_path = manager.get_extension_path(extension_id)
+
+    from isaacsim.asset.importer.urdf.impl.urdf_utils import merge_fixed_joints
 
     urdf_path = os.path.join(extension_path, "data", "urdf", "tests", "test_merge_joints.urdf")
 
@@ -636,9 +637,9 @@ def test_usd_structure_has_joints_and_links(sim_config):
 def test_link_density(sim_config):
     """Verify that link_density applies density to rigid body links.
 
-    Note: The Franka Panda URDF has explicit mass on all links, so ``_apply_link_density``
-    only sets density on links without explicit mass (mass == 0). This test verifies the
-    pipeline runs without errors when link_density is set.
+    Note: The Franka Panda URDF has explicit mass on all links, so the importer's
+    ``apply_link_density`` only sets density on links without explicit mass (mass == 0).
+    This test verifies the pipeline runs without errors when ``link_density`` is set.
     """
     sim, config = sim_config
     test_dir = os.path.dirname(os.path.abspath(__file__))
@@ -665,8 +666,8 @@ def test_link_density(sim_config):
 
 
 @pytest.mark.isaacsim_ci
-def test_collider_type_convex_decomposition(sim_config):
-    """Verify that collider_type='convex_decomposition' runs without error and produces valid output.
+def test_collision_type_convex_decomposition(sim_config):
+    """Verify that ``collision_type='Convex Decomposition'`` runs without error and produces valid output.
 
     Note: MeshCollisionAPI is applied on the intermediate stage before the asset transformer.
     The transformer may not preserve these schemas in the final output, so this test
@@ -678,7 +679,7 @@ def test_collider_type_convex_decomposition(sim_config):
     os.makedirs(output_dir, exist_ok=True)
 
     config.collision_from_visuals = True
-    config.collider_type = "convex_decomposition"
+    config.collision_type = "Convex Decomposition"
     config.force_usd_conversion = True
     config.usd_dir = output_dir
     urdf_converter = UrdfConverter(config)

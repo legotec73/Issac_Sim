@@ -66,6 +66,18 @@ from isaaclab_ov.renderers import OVRTXRendererCfg  # noqa: E402
 SIM_DT = 1.0 / 60.0
 MULTI_TILE_COUNT = 4
 
+# Mark the gaussian-on-OVRTX tests xfail by default: the wrapper-side
+# ``carb.settings.set_bool`` call that disables RTX-side tonemapping is a
+# no-op for the kit-less ovrtx backend, and the equivalent must be applied
+# externally before launching pytest.
+_XFAIL_OVRTX_GAUSSIAN_PPISP = pytest.mark.xfail(
+    reason=(
+        "kit-less ovrtx cannot toggle RTX-side tonemapping at runtime; the equivalent must be "
+        "applied externally before launching pytest"
+    ),
+    strict=False,
+)
+
 
 def _ovrtx_sim_cfg(device: str) -> SimulationCfg:
     return SimulationCfg(
@@ -77,6 +89,7 @@ def _ovrtx_sim_cfg(device: str) -> SimulationCfg:
 
 @pytest.mark.parametrize("device", ["cuda:0"])
 @pytest.mark.isaacsim_ci
+@_XFAIL_OVRTX_GAUSSIAN_PPISP
 def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_ovrtx(device):
     """Wrapper ISP via ``ovrtx`` must show every ISP-feature signature.
 
@@ -105,6 +118,7 @@ def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_ovrtx(device):
 
 @pytest.mark.parametrize("device", ["cuda:0"])
 @pytest.mark.isaacsim_ci
+@_XFAIL_OVRTX_GAUSSIAN_PPISP
 def test_camera_ppisp_wrapper_signatures_on_synthetic_gaussians_ovrtx_multitile(device):
     """Multi-tile wrapper ISP via ``ovrtx`` must hold the same invariants
     independently for every tile.

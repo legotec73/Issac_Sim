@@ -141,6 +141,8 @@ def test_newton_warp_wraps_requested_rgb_hdr_output():
     """NewtonWarpRenderer wires requested RGB_HDR tensors to the Newton HDR output slot."""
     pytest.importorskip("isaaclab_newton")
     pytest.importorskip("newton")
+    wp = pytest.importorskip("warp")
+    wp.init()
     from isaaclab_newton.renderers.newton_warp_renderer import RenderData
 
     fake_sensor = SimpleNamespace(model=SimpleNamespace(world_count=2, device="cpu"))

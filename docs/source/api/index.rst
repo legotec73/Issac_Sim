@@ -174,6 +174,23 @@ The following modules are available in the ``isaaclab_newton`` extension:
    lab_newton/isaaclab_newton.sensors
    lab_newton/isaaclab_newton.sim.schemas
 
+isaaclab_ovphysx extension
+--------------------------
+
+The following modules are available in the ``isaaclab_ovphysx`` extension:
+
+.. currentmodule:: isaaclab_ovphysx
+
+.. autosummary::
+   :toctree: lab_ovphysx
+
+   scene_data_providers
+
+.. toctree::
+   :hidden:
+
+   lab_ovphysx/isaaclab_ovphysx.scene_data_providers
+
 isaaclab_ov extension
 ---------------------
 
